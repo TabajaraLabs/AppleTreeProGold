@@ -73,7 +73,7 @@ iobuf_alloc/iobuf_free e a troca LC/ROM funcionam (opens e Execute OK).
 
 ## Pontos ainda NAO verificados em hardware
 - driver Videx (bancos $C0B0+4n, RAM $CC00-$CDFF, bit 7 = inverso) - escrito de memoria
-- Execute de programa BAS; comandos em arquivos marcados (^A/OA+tecla). (Quit testado: volta ao BASIC.)
+- (2026-11-29: Execute de BAS e comandos em arquivos marcados TESTADOS - ver 'Testes de 2026-11-29 tarde'.) (Quit testado: volta ao BASIC.)
 - Modo de teste: teclas pela serial se perdem se chegarem com o AT ocupado (a SSC guarda 1 byte);
   o atpg_host espera 0,6 s entre teclas. No Git Bash use MSYS_NO_PATHCONV=1 ao mandar caminhos "/VOL/...".
 
@@ -354,3 +354,20 @@ PASSAR pelo X com a seta montava a lista inteira (~6-7 s) e as teclas se perdiam
 - IIe (S=9C90, 13:41-13:44): X montado 1 vez (~6 s); BAD.DIR -> X: lista completa 1 s depois (antes ~6 s); RET na janela
   na hora; ^S S monta (~6 s); ^S N e ^S S de novo: instantaneos. Ajuda (?) lida do banco 1 OK.
 - Ideia futura: lembrar o cursor (fcur/ftop) por slot.
+
+## Testes de 2026-11-29 tarde (lista de pendencias)
+- Commit f94583e (etapas 4/5 + loader v2) antes dos testes.
+- Comandos em arquivos marcados (IIe): no /PATCH, T T T (3 marcados, 896 bytes) -> ^A C -> "Copy to:" (vem com o diretorio
+  atual; apagar com LEFT) /RAM -> copiados, marcas limpas; no /RAM ^T (todos) -> ^A D -> Y -> N -> 0 arquivos. OK.
+  Obs.: a lista do Log tem DOIS /PATCH (o 1o e o 2o itens); /SAN32 = 4 setas, /RAM = 5, /TOTAL.REPLAY = 7.
+- Execute de BAS: NAO funcionava ("Incompatible format", $4A): o exec() do cc65 so lanca SYS ($FF) e BIN ($06).
+  Corrigido: do_exec procura BASIC.SYSTEM no diretorio do programa, depois na raiz do volume, e lanca
+  sys_exec("/VOL/BASIC.SYSTEM", "/VOL/.../PROG") - o cc65 passa o 2o argumento pelo protocolo de partida do ProDOS
+  ($2006). Sem BASIC.SYSTEM: erro $46 com o caminho procurado. sys_exec(path, arg) (plat.h).
+- O exec() do cc65 copia seu stub para logo abaixo de $03D0 ANTES de checar o tipo: por cima do loader serial ($0300-$03C4).
+  Se o exec falhar o AT continua com o loader estragado e o ^\ seguinte trava. sys_exec guarda $0300-$03CF no iobuf e
+  restaura depois. (Custou um reboot.)
+- IIe (S=C23C): Execute /SAN32/SM -> BASIC.SYSTEM roda o SM -> '*' do Monitor pela serial 0,7 s depois do Y. OK.
+- Fim do arquivo agora em $BE17 (HELP): ~230 bytes livres ate $BF00.
+- Licao de roteiro: depois de um comando que pode falhar, capturar a tela ANTES de mandar outras teclas (uma mensagem de
+  erro foi apagada pelo PRINT 1 de sondagem, que entrou no AT como teclas).

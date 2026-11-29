@@ -140,7 +140,7 @@ int fs_read(int h, void *b, u16 n) { return read(h, b, n); }
 u8 fs_seek(int h, u32 o) { return lseek(h, o, SEEK_SET) < 0; }
 void fs_close(int h) { close(h); }
 void clk_get(u16 *d, u16 *t) { *d = (26 << 9) | (11 << 5) | 22; *t = (14 << 8) | 5; }
-u8 sys_exec(const char *p) { printf("EXEC %s\n", p); return 0x46; }
+u8 sys_exec(const char *p, const char *a) { printf("EXEC %s %s\n", p, a); return 0x46; }
 void prn_begin(void) { printf("PRN:"); }
 void prn_char(char c) { putchar(c == '\r' ? '\n' : c); }
 void prn_end(void) {}

@@ -135,7 +135,8 @@ u8   fs_seek(int h, u32 off);
 void fs_close(int h);
 
 void clk_get(u16 *date, u16 *time);
-u8   sys_exec(const char *path);            /* only returns on error */
+u8   sys_exec(const char *path, const char *arg); /* SYS program (arg: its startup pathname,
+                                                   ProDOS protocol); only returns on error */
 void prn_begin(void);
 void __fastcall__ prn_char(char c);
 void prn_end(void);

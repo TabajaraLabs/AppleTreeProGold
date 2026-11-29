@@ -204,10 +204,12 @@ void clk_get(u16 *date, u16 *time)
     *time = ((u16)*(u8 *)0xBF93 << 8) | *(u8 *)0xBF92;
 }
 
-u8 sys_exec(const char *path)
+u8 sys_exec(const char *path, const char *arg)
 {
     scr_done();
     _oserror = 0;
-    exec(path, "");
+    memcpy(iobuf, (void *)0x0300, 0xD0);  /* exec() puts its stub just below $03D0 even when it */
+    exec(path, arg);                      /* then fails: keep the serial loader (test mode) */
+    memcpy((void *)0x0300, iobuf, 0xD0);
     return oserr();
 }

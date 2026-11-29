@@ -1531,7 +1531,16 @@ static void do_exec(void)
     file_path(fi, pbuf);
     strcpy(tmp, "Execute "); strcat(tmp, pbuf); strcat(tmp, " ?");
     if (!confirm(tmp)) return;
-    err = sys_exec(pbuf);
+    if (F(fi)->type == T_BAS) {
+        /* cc65's exec() runs only SYS/BIN files ($4A otherwise): start BASIC.SYSTEM with the
+           program as its startup pathname - from the program's directory, else the volume root */
+        strcpy(pbuf2, pbuf); strcpy(strrchr(pbuf2, '/') + 1, "BASIC.SYSTEM");
+        if (fs_getinfo(pbuf2, &ent)) {
+            strcpy(pbuf2, pbuf); strcpy(strchr(pbuf2 + 1, '/') + 1, "BASIC.SYSTEM");
+            if (fs_getinfo(pbuf2, &ent)) { error(0x46, pbuf2); redraw = R_ALL; return; }
+        }
+        err = sys_exec(pbuf2, pbuf);
+    } else err = sys_exec(pbuf, "");
     scr_init();
     error(err, pbuf);
     redraw = R_ALL;
