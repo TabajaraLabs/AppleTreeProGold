@@ -186,3 +186,7 @@ void vl_rekey(void) { exit(3); }
 u16 vl_end(u16 i) { (void)i; exit(3); }
 u16 vt_n; u8 vt_off;
 void vl_ties(void) { exit(3); }
+
+/* log fast path: Apple only (lgscan.inc) */
+u8 lg_fast, lg_dir; u32 lg_done, lg_bytes;
+u8 lg_scan(void) { return 0; }

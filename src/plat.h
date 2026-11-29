@@ -121,7 +121,11 @@ u8   fs_volinfo(const char *vol, u16 *total, u16 *used);
    chain): reading a directory FILE through ProDOS wraps after 128 blocks / 64 KB
    (X of Total Replay: 147 blocks; entries were read twice and the last blocks lost). */
 u8   fs_opendir(const char *path, u16 key);
-u8   fs_readdir(struct fent *e);
+u8   fs_readdir(struct fent *e);   /* 1 = entry in e, 2 = next block read, 0 = end; with
+                                    lg_fast only directories come back (lg_scan stores the files) */
+extern u8  lg_fast, lg_dir;
+extern u32 lg_done, lg_bytes;
+u8   lg_scan(void);
 void fs_closedir(void);
 u8   fs_getinfo(const char *path, struct fent *e);
 u8   fs_setaccess(const char *path, u8 access);

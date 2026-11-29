@@ -33,7 +33,7 @@ static struct dnode dirs[MAXDIRS];
 u8  iobuf[1024];
 
 static u8  ndirs, norder;
-static u16 nfiles, nlogged;
+u16 nfiles; static u16 nlogged;           /* (nfiles, maxfiles, overflow: also lgscan.inc) */
 /* what a built list leaves behind (saved / restored whole by the list cache, vc_*) */
 static struct { u16 nv, vtot, cn; u32 cb; } vs;
 #define nv    vs.nv                       /* entries in the visible list */
@@ -49,7 +49,7 @@ static u16 dfirst[MAXDIRS];
 #endif
 static u16 dcount[MAXDIRS];               /* files logged in each directory */
 static u16 dkey[MAXDIRS];                 /* key block of each directory (0 = volume root) */
-static u8  overflow;
+u8  overflow;
 
 
 /* ------------------------------------------------------------------ */
@@ -64,7 +64,7 @@ static u8  overflow;
 static u8  fcache[NS][32];
 static u16 ftag[NS];                      /* record index + 1 held by the slot, 0 = empty */
 static u16 fdirty;                        /* one bit per slot */
-static u16 maxfiles;
+u16 maxfiles;
 static u8  xm_nb;                         /* RamWorks banks above bank 0 */
 
 static void rec_io(u8 sl, u16 i, u8 wr)
@@ -466,21 +466,14 @@ static u16 vol_total, vol_used;
 #endif
 #ifdef __CC65__
 /* Apple without RamWorks (vl_bank = 0): at most NS (16) entries in v16[]; a plain insertion
-   sort comparing the records (the C version of the bank sort below stays in the harness). */
-static int vcmp(u16 a, u16 b)
-{
-    static struct file x; struct file *y; u32 ka, kb;
-    x = *F(a); y = F(b);                  /* (copy first: F(b) may reuse F(a)'s cache slot) */
-    ka = mkkey(&x, a); kb = mkkey(y, b);
-    if (ka != kb) return ka < kb ? -1 : 1;
-    return sortkey == 4 ? 0 : stricmp(x.name, y->name);
-}
+   sort by key (first 6 characters / type / date / size), comparing the records (the C version of the bank sort below stays in the harness). */
+static u32 vkey_of(u16 i) { return mkkey(F(i), i); }   /* (key only: ties keep the disk order) */
 static void vsort_small(void)
 {
     u8 i, j; static struct ve t;
     for (i = 1; i < nv; ++i) {
         t = v16[i];
-        for (j = i; j && vcmp(v16[j - 1].i, t.i) > 0; --j) v16[j] = v16[j - 1];
+        for (j = i; j && vkey_of(v16[j - 1].i) > vkey_of(t.i); --j) v16[j] = v16[j - 1];
         v16[j] = t;
     }
 }
@@ -588,6 +581,8 @@ static void tmark(char c) { prn_begin(); prn_char('@'); prn_char(c); prn_char('\
 #define tmark(c)
 #endif
 
+static u8 allspec(void) { return filespec[0] == '*' && (!filespec[1] || !strcmp(filespec, "*.*")); }
+
 static void build_vlist(void)
 {
     u8 cd = curdir(); struct file *f; u8 pc = 0, d = showall ? NONE : cd, s, old = 0;
@@ -610,7 +605,7 @@ static void build_vlist(void)
         vc_p->d = VC_FREE; vl_bank = xm_nb - vc_b;
     }
 #ifdef __CC65__
-    if (vl_bank && filespec[0] == '*' && (!filespec[1] || !strcmp(filespec, "*.*"))) {
+    if (vl_bank && allspec()) {
         /* fast path (2026-11-29): records read straight from the banks by vl_build (a2io.s) */
         ftab_flush();
         vb_nv = vb_tot = vb_cn = 0; vb_cb = 0;
@@ -1110,9 +1105,12 @@ static void log_progress(const char *path, u16 nf, u32 done)
 
 static void log_volume(const char *path)
 {
-    u8 i, n, e, err = 0, errdir = 0;
-    u32 done = 6;                       /* volume directory + bitmap, roughly */
+    u8 i, n, e, err = 0, errdir = 0, r;
     const char *p = path + 1;
+    lg_done = 6; lg_bytes = 0;          /* blocks seen (volume directory + bitmap, roughly) */
+#ifdef __CC65__
+    lg_fast = xm_nb != 0;               /* files straight to the banks (lgscan.inc) */
+#endif
     n = 0;
     while (*p && *p != '/' && n < 15) volname[n++] = *p++;
     volname[n] = 0;
@@ -1124,21 +1122,21 @@ static void log_volume(const char *path)
     if (!splash_on) status("Logging disk...");
     for (i = 0; i < ndirs; ++i) {
         dir_path(i, pbuf);
-        log_progress(pbuf, nfiles, done);
-        dfirst[i] = nfiles;
+        log_progress(pbuf, nfiles, lg_done);
+        dfirst[i] = nfiles; lg_dir = i;
 #ifdef LOGDUMP                            /* diagnostic build: every entry read goes to the SSC */
         { const char *q = pbuf; prn_begin(); prn_char('#'); prn_char('0' + i / 10); prn_char('0' + i % 10);
           prn_char(' '); while (*q) prn_char(*q++); prn_char('\r'); prn_end(); }
 #endif
         if ((e = fs_opendir(pbuf, dkey[i])) == 0) {
             u8 tick = 0;
-            while (fs_readdir(&ent)) {
-                if (!(++tick & 15)) log_progress(0, nfiles, done);
+            while ((r = fs_readdir(&ent)) != 0) {
+                if (r == 2) { if (!(++tick & 3)) log_progress(0, nfiles, lg_done); continue; }
 #ifdef LOGDUMP
                 { const char *q = ent.name; prn_begin(); while (*q) prn_char(*q++);
                   prn_char(ent.type == T_DIR ? '/' : ' '); prn_end(); }
 #endif
-                done += ent.blocks;
+                lg_done += ent.blocks;
                 if (ent.type == T_DIR) { u8 nd = add_dir(ent.name, i); if (nd != NONE) dkey[nd] = ent.key; }
                 else add_file(i, &ent);
             }
@@ -1151,7 +1149,13 @@ static void log_volume(const char *path)
     build_order();
     i = find_dir(path);
     if (i != NONE) select_dir(i);
-    vc_clear(); vdirty = sdirty = 1;
+    vc_clear(); vdirty = 1;
+    sdirty = 1;
+    if (lg_fast && allspec()) {
+        st_tn = st_mn = nfiles; st_tb = st_mb = lg_bytes;   /* volume statistics from the log: */
+        st_gn = 0; st_gb = 0; sdirty = 0;                    /* no calc_stats pass (~7 s) */
+    }
+    lg_fast = 0;
     redraw = R_ALL;
     if (err) { dir_path(errdir, pbuf); error(err, pbuf); }
     if (overflow) message(overflow & 2 ? "Warning: too many files - not all were logged"
@@ -1695,7 +1699,7 @@ static void viewer(u16 fi)
 /* ------------------------------------------------------------------ */
 /* help                                                                */
 
-/* help text (2026-11-29): lines ending in NUL, in segment HELP - not kept in main RAM: the
+/* help text (2026-11-29): lines ending in NUL (a byte $80+n = n spaces), in segment HELP - not kept in main RAM: the
    constructor help_stash (a2io.s) copies it to RamWorks bank 1 at HELP_AUX before the BSS is
    cleared; help() reads it back from there.  Without a RamWorks only one line is shown. */
 #define HELP_AUX 0x8800
@@ -1706,22 +1710,22 @@ static void viewer(u16 fi)
 const char helptxt[] =
     "AppleTree Pro Gold " VERSION "  -  tree-style file manager for ProDOS 8\0"
     "\0"
-    "MOVING AROUND                         DIRECTORY WINDOW\0"
-    "  Arrows / ^K ^J ^H ^U  cursor          A  Avail - volume space\0"
-    "  OA+Up / ^W   page up                  D  Delete empty directory\0"
-    "  OA+Down / ^Z page down                F  Filespec (wildcards * and ?)\0"
-    "  OA+Left / ^Q top                      G  Global / S Showall files on disk\0"
-    "  OA+Right / ^E end                     I  Invert tags   T/U Tag/Untag dir\0"
-    "  RETURN  open / expand file window     L  Log another volume\0"
-    "  ESC     back to tree                  M  Make directory   R Rename\0"
-    "                                        -  collapse  +  expand  *  expand all\0"
-    "FILE WINDOW                             P  Print tree / file list (slot 1)\0"
+    "MOVING AROUND\231DIRECTORY WINDOW\0"
+    "  Arrows / ^K ^J ^H ^U  cursor\212A  Avail - volume space\0"
+    "  OA+Up / ^W\203page up\222D  Delete empty directory\0"
+    "  OA+Down / ^Z page down\220F  Filespec (wildcards * and ?)\0"
+    "  OA+Left / ^Q top\226G  Global / S Showall files on disk\0"
+    "  OA+Right / ^E end\225I  Invert tags\203T/U Tag/Untag dir\0"
+    "  RETURN  open / expand file window\205L  Log another volume\0"
+    "  ESC\205back to tree\222M  Make directory\203R Rename\0"
+    "\250-  collapse  +  expand  *  expand all\0"
+    "FILE WINDOW\235P  Print tree / file list (slot 1)\0"
     "  A  Attributes (lock / unlock)\0"
-    "  C  Copy        M  Move              TAGGED-FILE COMMANDS\0"
-    "  D  Delete      R  Rename              Hold Open-Apple, or press ^A first,\0"
-    "  T  Tag         U  Untag               then the command letter. Also:\0"
-    "  I  Invert      V  View (text/hex)     ^C copy ^D delete ^O move  ^T tag all\0"
-    "  X  eXecute SYS/BAS                    ^X untag all   ^P print\0"
+    "  C  Copy\210M  Move\216TAGGED-FILE COMMANDS\0"
+    "  D  Delete\206R  Rename\216Hold Open-Apple, or press ^A first,\0"
+    "  T  Tag\211U  Untag\217then the command letter. Also:\0"
+    "  I  Invert\206V  View (text/hex)\205^C copy ^D delete ^O move  ^T tag all\0"
+    "  X  eXecute SYS/BAS\224^X untag all\203^P print\0"
     "  ^S Sort order  ^F Format (names/full)\0"
     "\0"
     "Independent program, not affiliated with any commercial file manager.\0"
@@ -1740,12 +1744,16 @@ static void help(void)
     else
 #endif
     for (i = 0; i < HELP_N; ++i) {
+        u8 j, k, c;
 #ifdef __CC65__
-        xm_bank = 1; xm_addr = a; xm_ptr = tmp; xm_len = 81; xm_get(); h = tmp;
+        xm_bank = 1; xm_addr = a; xm_ptr = iobuf; xm_len = 81; xm_get(); h = (const char *)iobuf;
 #else
         h = helptxt + (a - HELP_AUX);
 #endif
-        scr_puts(1, i, h); a += strlen(h) + 1;
+        for (j = k = 0; (c = h[j]) != 0; ++j)            /* $80+n = n spaces */
+            if (c & 0x80) { c &= 0x7F; while (c--) tmp[k++] = ' '; } else tmp[k++] = c;
+        tmp[k] = 0;
+        scr_puts(1, i, tmp); a += j + 1;
     }
     putinv(1, 23, " Press any key ", 15);
     key_get();

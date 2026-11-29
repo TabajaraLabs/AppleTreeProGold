@@ -82,7 +82,8 @@ u8 fs_volinfo(const char *vol, u16 *total, u16 *used)
    directory as a file, and ProDOS wraps that file after 128 blocks (64 KB).            */
 static u8  dunit;                         /* unit of the volume being read */
 static u16 dblk;
-static u8  dent, depb, delen;
+u8  dent, depb, delen;                    /* (also used by lg_scan, lgscan.inc) */
+u8  lg_fast;                              /* RamWorks: files go to the banks in lg_scan */
 static struct { u8 cnt, unit; void *buf; u16 blk; } rbp;
 static struct { u8 cnt, unit; void *buf; } olp;
 
@@ -124,8 +125,11 @@ u8 fs_readdir(struct fent *e)
             dblk = iobuf[2] | ((u16)iobuf[3] << 8);
             if (!dblk || rdblk(dblk)) return 0;
             dent = 0;
+            return 2;                           /* new block: the log updates its progress */
         }
-        r = iobuf + 4 + (u16)dent++ * delen;
+        if (lg_fast) { if (!lg_scan()) continue; n = dent - 1; }   /* files stored by lg_scan */
+        else n = dent++;
+        r = iobuf + 4 + (u16)n * delen;
         if (!(r[0] & 0xF0)) continue;          /* deleted entry */
         n = r[0] & 15;
         memcpy(e->name, r + 1, n); e->name[n] = 0;

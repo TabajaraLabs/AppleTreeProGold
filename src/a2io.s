@@ -805,4 +805,5 @@ vl_lcout:
         rts
         .code
         .include "vlbuild.inc"
+        .include "lgscan.inc"
 

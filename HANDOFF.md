@@ -281,6 +281,7 @@ Objetivo: mostrar todos os arquivos do X (1878) e liberar RAM principal. vl[512]
 - [ ] Data e hora no topo, a direita (2026-11-29: aparece! ha No-Slot-Clock; o relogio esta ~10h48 atrasado). O codigo ja existe (draw_hdr, colunas 63-79, MLI GET_TIME $82 e $BF90-$BF93),
       mas so aparece se o ProDOS tiver relogio (data != 0); no IIe do usuario a linha fica vazia. Ver qual relogio ele
       tem (No-Slot-Clock / placa de relogio / nenhum) e, sem relogio, decidir o que mostrar.
+- [x] (2026-11-29 tarde) Log ~38 s -> ~10 s no /TOTAL.REPLAY (etapa 6).
 - [x] Log: contador e barra agora mudam a cada 16 entradas tambem dentro do diretorio (log_progress(0, ...) no laco
       do fs_readdir; 2026-11-29). Log do /TOTAL.REPLAY ~40 s no IIe (2640 arquivos). Otimizar a leitura fica para depois.
 - [x] Medido (build -DPROFILE): X = montagem+desenho 2,2 s + ordenacao 0,4 s + desempate ~4 s (ver etapa 3).
@@ -371,3 +372,19 @@ PASSAR pelo X com a seta montava a lista inteira (~6-7 s) e as teclas se perdiam
 - Fim do arquivo agora em $BE17 (HELP): ~230 bytes livres ate $BF00.
 - Licao de roteiro: depois de um comando que pode falhar, capturar a tela ANTES de mandar outras teclas (uma mensagem de
   erro foi apagada pelo PRINT 1 de sondagem, que entrou no AT como teclas).
+
+## Etapa 6: log rapido (2026-11-29 tarde) - TESTADO no IIe: /TOTAL.REPLAY ~38 s -> ~10 s
+- Perfil (builds -DLOGPROF=1..4, binarios em build/arquivo/ATPG_L?.SYSTEM; codigo LOGPROF ja removido; cronometro =
+  snap pendente na SSC, atendido quando o AT fica livre: hora da tela - 1,1 s): log 30,6 s = add_file 13,4 + fs_readdir
+  4,9 + barra de progresso 5,7 + leitura dos blocos/percurso ~6,6; depois do log, calc_stats ~7 s.
+- src/lgscan.inc (lg_scan, asm): percorre as entradas do bloco no iobuf a partir de dent; ARQUIVO -> registro de 30 bytes
+  (nome zerado ate 16, demais campos pela tabela lg_map) gravado direto no banco com xm_put; nfiles++, lg_done += blocos,
+  lg_bytes += tamanho; DIRETORIO -> devolve 1 (o C faz add_dir); fim do bloco -> 0. Tabela cheia: overflow |= 2.
+  nfiles, maxfiles, overflow (atpg.c) e dent, depb, delen (plat_a2.c) deixaram de ser static (o asm usa).
+- fs_readdir: com lg_fast (so com RamWorks) devolve so diretorios; devolve 2 a cada bloco novo (nos dois modos): a barra
+  anda a cada 4 blocos. Estatisticas do volume saem do log (lg_bytes) quando lg_fast e filespec *.* (allspec()):
+  sem calc_stats. Sem RamWorks: caminho C antigo + calc_stats.
+- Memoria: ajuda comprimida (byte $80+n = n espacos; help() expande em tmp, le do banco para iobuf); vsort_small compara
+  so a chave (sem stricmp/copia do registro: -438 bytes). Fim do arquivo em $BDB8 (~330 livres), BSS ate $BA71.
+- Medido no IIe (S=3477): RET -> tela pronta ~10 s; totais 2.640 / 32.256.445; X igual ao de antes.
+- Proximos ganhos possiveis: leitura dos blocos (~6 s: READ_BLOCK do ProDOS/CFFA) e add_dir/dir_path por diretorio.
