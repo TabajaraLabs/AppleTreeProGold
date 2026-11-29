@@ -308,8 +308,98 @@ _scr_fill:
         jmp @lp
 @done:  rts
 
+; ---------------------------------------------------------------- test mode: Ctrl-Reset
+; cc65's crt0 points the RESET vector at exit (ProDOS QUIT -> Bitsy Bye).  With the serial
+; loader v2 resident ("AT" at $0303, JMP at $0308) a constructor points it at the loader's
+; command entry instead, so Ctrl-Reset (or a reset from the PC) lands in the loader.
+; In ONCE: runs once after crt0 sets the vector, and its bytes become BSS afterwards (free).
+        .import reset
+        .constructor tm_reset
+        .segment "ONCE"
+tm_reset:
+        lda $0303
+        cmp #'A'
+        bne @r
+        lda $0304
+        cmp #'T'
+        bne @r
+        lda $0308
+        cmp #$4C                ; loader v2: JMP cmdent at $0308 (v1 has no such entry)
+        bne @r
+        ldx #$08                ; crt0 reset: X = low, A = high; sets SOFTEV and PWREDUP
+        lda #$03
+        jmp reset
+@r:     rts
+        .code
+
+; ---------------------------------------------------------------- help text -> RamWorks bank 1
+; The help text (atpg.c helptxt, segment HELP, see atpg.cfg) is loaded after the LC image, in what
+; becomes BSS.  This constructor runs before crt0 clears the BSS and before crt0 copies the LC: it
+; copies the LC itself (same as crt0, which copies it again later) so it can call xm_init, then
+; puts the text in bank 1 at $8800 (above the file records, $0800-$87FF).  It must not write
+; any BSS variable: the BSS overlays ONCE and the LC image at this point.
+        .import __HELP_LOAD__, __HELP_SIZE__, __ONCE_LOAD__, __ONCE_SIZE__
+        .import __LC_LAST__, __LC_START__, bltu2
+        .constructor help_stash
+        .segment "ONCE"
+help_stash:
+        bit $C081                       ; LC bank 2: read ROM, write RAM
+        bit $C081
+        lda #<(__ONCE_LOAD__ + __ONCE_SIZE__)
+        ldy #>(__ONCE_LOAD__ + __ONCE_SIZE__)
+        sta $9B
+        sty $9C
+        lda #<((__ONCE_LOAD__ + __ONCE_SIZE__) + (__LC_LAST__ - __LC_START__))
+        ldy #>((__ONCE_LOAD__ + __ONCE_SIZE__) + (__LC_LAST__ - __LC_START__))
+        sta $96
+        sty $97
+        lda #<__LC_LAST__
+        ldy #>__LC_LAST__
+        sta $94
+        sty $95
+        jsr bltu2                       ; Applesoft block move (ROM)
+        bit $C080                       ; LC bank 2: read RAM
+        jsr _xm_init                    ; (uses only zero page and the soft switches)
+        cmp #0
+        beq @r                          ; no RamWorks: help() shows one line
+        lda #<__HELP_LOAD__             ; NOT xm_put: its variables are in the BSS, which
+        sta ptr1                        ; overlays this code and the LC image (crt0 copies the
+        lda #>__HELP_LOAD__             ; LC again after the constructors) - zero page only
+        sta ptr1+1
+        lda #$00
+        sta ptr2
+        lda #$88
+        sta ptr2+1
+        php
+        sei
+        lda #1
+        sta XMBANK
+        sta RAMWRON                     ; writes -> aux bank 1 (code and source stay in main)
+        ldx #>(__HELP_SIZE__ + 255)     ; pages
+        ldy #0
+@l:     lda (ptr1),y
+        sta (ptr2),y
+        iny
+        bne @l
+        inc ptr1+1
+        inc ptr2+1
+        dex
+        bne @l
+        sta RAMWROFF
+        lda #0
+        sta XMBANK
+        plp
+@r:     rts
+        .code
+
 ; ---------------------------------------------------------------- keyboard
 _key_get:
+        lda key_pend            ; test-mode byte read by vb_chk (vlbuild.inc)?
+        beq @w
+        and #$7F
+        ldx #0
+        stx key_pend
+        beq @sk                 ; (always)
 @w:     lda KBD
         bmi @kbd
         lda _test_mode
@@ -319,7 +409,11 @@ _key_get:
         beq @w
         lda SSCDATA
         and #$7F
-        cmp #$1E                ; ^^ = send screen dump to the test host
+@sk:    cmp #$1C                ; ^\ = back to the serial loader v2, command entry $0308 (test
+        bne @nl                 ;      mode only: it is resident, test_mode was set by its signature;
+        bit $C082               ;      loader v1 has no $0308 entry: needs tools/loader_v2).
+        jmp $0308               ;      ROM in: the next program's crt0 calls the Monitor ROM
+@nl:    cmp #$1E                ; ^^ = send screen dump to the test host
         bne @nd
         jsr dump
         jmp @w
@@ -351,7 +445,10 @@ _key_get:
         ldx #0
         rts
 
+        .segment "LC"           ; (main RAM is full)
 _key_avail:
+        lda key_pend
+        bne @r
         lda KBD
         and #$80
         bne @r
@@ -361,6 +458,9 @@ _key_avail:
         and #$08
 @r:     ldx #0
         rts
+        .bss
+key_pend: .res 1                ; test-mode key read early by vb_chk (bit 7 set), 0 = none
+        .code
 
 ; send 'S' + 1024 bytes of main text page + 1024 bytes of aux text page
 dump:   lda #'S'

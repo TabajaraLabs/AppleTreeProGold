@@ -20,7 +20,7 @@ placa Videx de 80 colunas no slot 3.
 ## Mapa de memoria (Apple)
 $0800-$13FF arvore de diretorios (144 x 21 bytes) | $1400 order | $1490 vlist |
 $1600 lista de volumes | $1700 checkpoints do visualizador | $1800-$1FFF 2 buffers ProDOS |
-$2000-$BEFF programa (cc65 apple2-system.cfg, pilha C $400) | LC $D400-$DFFF visualizador.
+$2000-$BEFF programa (cc65, src/atpg.cfg = apple2-system.cfg + segmento HELP; pilha C $300) | LC $D400-$DFFF visualizador.
 ATENCAO heap: o opendir do cc65 faz malloc de ~590 bytes, no heap entre o fim do BSS e a pilha. O tamanho
 da pilha tem de ir para o LINKER (`-Wl -D,__STACKSIZE__=0x400`); `-D __STACKSIZE__` sozinho vai so para o
 compilador e a pilha fica com 2 KB -> heap pequeno -> volumes aparecem vazios (era o "I/O error" de 2026-11-22).
@@ -173,7 +173,7 @@ sessao NOVA a partir deste HANDOFF sai bem mais barato.
 ## Compilar
 cc65 snapshot "V2.19 - Git eebf54a" instalado em C:/Users/Alexandre/cc65 (bin/cl65). Nesse snapshot a data/hora
 do dirent ficam em d_mtime.date / d_mtime.time (plat_a2.c ja ajustado). No Git Bash:
-`PATH=/c/Users/Alexandre/cc65/bin:$PATH cl65 -t apple2 -C apple2-system.cfg -Os -Cl -D __STACKSIZE__=0x300 -m build/atpg.map -o build/ATPG.SYSTEM src/atpg.c src/plat_a2.c src/a2io.s`
+`PATH=/c/Users/Alexandre/cc65/bin:$PATH cl65 -t apple2 -C src/atpg.cfg -Os -Cl -Wl -D,__STACKSIZE__=0x300 -m build/atpg.map -o build/ATPG.SYSTEM src/atpg.c src/plat_a2.c src/a2io.s`
 e (imagem BOOTAVEL, pedido do usuario em 2026-11-29: e ela que vai para o GitHub)
 `python tools/mkpo.py -b tools/prodos/BOOTBLOCK build/appletree.po APPLETREE tools/prodos/PRODOS:FF:0000 build/ATPG.SYSTEM:FF:2000 tools/prodos/BASIC.SYSTEM:FF:2000`
 (ou `make`). tools/prodos = bootblock, PRODOS 2.4.3 e BASIC.SYSTEM 1.7 tirados de Documents/Claude/Apple II/ProDOS_InstBoot/
@@ -237,6 +237,32 @@ Objetivo: mostrar todos os arquivos do X (1878) e liberar RAM principal. vl[512]
   diretorio/ordem (voltar ao X ficaria instantaneo); (c) acelerar o log (~40 s).
 - Status 'telas': com o AT ocupado o snap volta com 0 bytes; repetir o snap ate vir a tela serve de cronometro.
 
+## Loader v2, volta por software e Ctrl-Reset (2026-11-29 tarde) - TESTADO no IIe
+- tools/mkloader.py gera loader_v2.bin (padrao; `-1` gera o v1 = loader.bin, igual byte a byte). 197 bytes $0300-$03C4.
+  $0300 JMP start (300G como no v1) | $0303 "ATL" | $0306 PAGE | $0307 NBLK | $0308 JMP cmdent (entrada NOVA).
+  cmdent programa o 6551 (controle $C09B=$1F, comando $C09A=$4B: lidos do IIe do usuario = 19200 8N1, DTR, sem IRQ;
+  o reset de hardware zera o ACIA) e espera comando: $1C -> 'K' (ping); 'U' PAGE NBLK -> carrega; 'J' -> roda.
+  Fim da carga no v2: 'S' + soma alta + soma baixa (bytes crus; o v1 manda o texto S=xxxx). Progresso: o caractere em
+  $07F7 muda a cada bloco (os pontinhos sairam para caber em $0300-$03CF).
+- AT: no modo de teste o byte $1C (^\) faz `bit $C082` (ROM; o crt0 do proximo programa chama a ROM do Monitor - sem
+  isso o AT recarregado travava na partida) e `jmp $0308`. Construtor tm_reset (segmento ONCE, nao custa RAM): se o
+  loader v2 esta residente (AT em $0303, JMP em $0308) aponta o vetor de reset para $0308 - o crt0 do cc65 aponta para
+  _exit (ProDOS QUIT -> Bitsy Bye). Fora do modo de teste nada muda.
+- atpg_host.py: upload() primeiro faz loader_ping() ($1C ate 6 vezes; um AT rodando salta no 1o e o loader responde 'K'
+  no seguinte) -> 'U' + flush + 0,2 s (sem a pausa o Windows perdia os bytes ao mudar o timeout); sem resposta -> caminho
+  antigo pelo Monitor (306:PP NN, 300G). got_sum() entende v1 e v2. `atpg_host COM9 monitor` = so o ping.
+- Disco do usuario (/SAN32, prefixo do SM): ATLOADER = v2 (original renomeado ATLOADER.V1); SM ganhou a linha
+  `26 POKE 1010,8: POKE 1011,3: CALL -1169` (original = SM.V1). Copia do loader: build/atloader_v2.po (BIN A$0300).
+- Testado (13:17-13:25): upload pelo Monitor OK; upload com o AT rodando (sem Monitor) OK e o AT novo sobe; Ctrl-Reset com
+  o AT rodando cai no loader (tela fica com o AT em 40 colunas: o reset desliga o 80COL) e o upload seguinte entra direto.
+- => Fluxo novo: o SM so precisa rodar uma vez por boot. Depois: `#atpg upload` funciona com o AT rodando; se o AT
+  travar, o usuario so aperta Ctrl-Reset (nada de SM). Ctrl-OA-Reset continua sendo reboot.
+- Ideia (nivel 3, nao feito, depende do usuario): DTR/RTS do cabo -> opto/transistor -> /RESET do barramento (pino 31,
+  coletor aberto) para a ponte resetar o Apple sozinha.
+- Obs.: depois do ^\ o AT abriu no /PATCH, nao no /ROM (prefixo do ProDOS diferente); investigar se importar.
+- Descoberto: o /SAN32 tem NS.CLOCK.SYSTEM (No-Slot-Clock): a data/hora do topo APARECE, mas o relogio esta ~10h48 atrasado
+  (02:36 no AT as 13:25). Item "data e hora" da lista: acertar o relogio (nao e bug do AT).
+
 ## Para comecar a proxima sessao (2026-11-29)
 - Pedir acesso a Documents/Claude/Apple II/appletree e a Documents/Claude/pontes.
 - cc65 na VM do Claude (some a cada sessao): `git clone --depth 1 https://github.com/cc65/cc65.git` em $HOME,
@@ -246,19 +272,85 @@ Objetivo: mostrar todos os arquivos do X (1878) e liberar RAM principal. vl[512]
   envio/*.txt com `#raw`, `#atpg upload build\ATPG.SYSTEM`, `#atpg run`, `#pause 8`, `#atpg keys ...`, `#atpg snap`.
   Teclas que chegam com o AT ocupado se perdem (SSC guarda 1 byte): uma tecla por vez com {WAIT} nos passos lentos.
 - O volume de boot pode mudar (ex.: /PATCH): conferir a lista do L antes de escolher volume por numero de setas.
-- Proximo passo combinado: medir por VBL e acelerar a entrada em diretorio grande (X ~11 s; ver etapa 3).
-- NAO mandar `#atpg upload` com o AT rodando: o loader so ouve com o Apple no Monitor (`*`). Se o AT estiver rodando,
-  pedir ao usuario reset + SM.BAS antes.
+- Proximo passo combinado (2026-11-29 tarde): passo 1 = montagem interrompivel (FEITO, ver 'Etapa 4'); passo 2 = guardar a
+  lista pronta de cada diretorio/ordem nos bancos livres.
+- (desde a tarde de 2026-11-29, loader v2) `#atpg upload` PODE ser mandado com o AT rodando (ver secao do loader v2).
+  AT travado: pedir so Ctrl-Reset. SM so depois de boot/Bitsy Bye. NUNCA `#atpg run` sem upload antes.
 
 ## Lista de coisas a fazer (pedidos do usuario)
-- [ ] Data e hora no topo, a direita. O codigo ja existe (draw_hdr, colunas 63-79, MLI GET_TIME $82 e $BF90-$BF93),
+- [ ] Data e hora no topo, a direita (2026-11-29: aparece! ha No-Slot-Clock; o relogio esta ~10h48 atrasado). O codigo ja existe (draw_hdr, colunas 63-79, MLI GET_TIME $82 e $BF90-$BF93),
       mas so aparece se o ProDOS tiver relogio (data != 0); no IIe do usuario a linha fica vazia. Ver qual relogio ele
       tem (No-Slot-Clock / placa de relogio / nenhum) e, sem relogio, decidir o que mostrar.
 - [x] Log: contador e barra agora mudam a cada 16 entradas tambem dentro do diretorio (log_progress(0, ...) no laco
       do fs_readdir; 2026-11-29). Log do /TOTAL.REPLAY ~40 s no IIe (2640 arquivos). Otimizar a leitura fica para depois.
-- [ ] PROXIMO: medir por VBL ($C019) as etapas de entrar num diretorio grande (~11 s no X) e otimizar (ver etapa 3).
+- [x] Medido (build -DPROFILE): X = montagem+desenho 2,2 s + ordenacao 0,4 s + desempate ~4 s (ver etapa 3).
+- [x] Passar pelo X na arvore nao trava mais (etapa 4, passo 1).
+- [x] Passo 2: cache das listas prontas (etapa 5) - voltar ao X e trocar nome<->tamanho e instantaneo.
+- [ ] Depois: chave de 12 caracteres ou desempate mais barato (primeira entrada no X ainda ~6 s).
+- [x] RAM principal liberada (etapa 5: ajuda no banco 1, sort pequeno). LC continua com 3 bytes livres.
 - [ ] ATPG.INDEX persistente na raiz de volumes > 5 MB (sugestao do usuario) - so depois de otimizar o log; precisa
       validar (bloco-chave + file_count de cada diretorio + blocos usados) e opcao de forcar releitura.
 - [x] Lista visivel limitada a 512: agora 7680 (4+ bancos) / 2218 (1-3 bancos) na RamWorks (etapa 3).
 - [x] Diretorios duplicados no /TOTAL.REPLAY: bug do ProDOS em diretorios > 128 blocos; corrigido (READ_BLOCK).
 - [ ] Limite de 144 diretorios (dirs em $0800).
+
+## Etapa 4: montagem da lista interrompivel na arvore (passo 1) - 2026-11-29 tarde
+Problema: no modo arvore o painel de estatisticas e a janelinha de arquivos mostram o diretorio SOB O CURSOR, entao so
+PASSAR pelo X com a seta montava a lista inteira (~6-7 s) e as teclas se perdiam.
+- vlbuild.inc: `vb_chk` (segmento LC) - se `vb_poll` e ha tecla esperando (KBD bit 7; no modo de teste, byte na SSC) marca
+  `vb_abort` e devolve C=1. Chamada a cada registro no vl_build e a cada grupo no vl_ties (vt_level); vl_ties guarda o S
+  do 6502 na entrada (vt_sp) e o vt_abt restaura a pilha (sai de ate 3 niveis de recursao) e o vl_kb.
+- Modo de teste: o byte da SSC precisa ser LIDO para ser visto. vb_chk le: se for ^^ ($1E, pedido de captura) responde
+  na hora (dump) e continua montando; outra tecla vai para `key_pend` (bit 7 ligado) e aborta. key_get atende key_pend
+  primeiro (entra no despacho serial: $1D = prefixo Open-Apple continua funcionando); key_avail (movido para o LC) tambem
+  olha key_pend. 1a versao sem isso: cada snap abortava a montagem e o X ficava "No files!".
+- atpg.c: so o laco principal liga vb_poll, e so no modo arvore (vb_poll = !mode). Lista abortada: nv = 0, vdirty fica
+  ligado, draw_files/draw_stats nao remontam (vdirty && !vb_abort); a volta seguinte do laco remonta (vb_abort forca
+  R_FILES|R_STATS). Tecla que nao e de navegacao (navkeys[]: setas, PgUp/PgDn, Home/End) com a lista abortada -> monta a
+  lista inteira (sem poll) ANTES do comando, para nenhum comando ver lista pela metade. O laco em C (filespec diferente
+  de *.*) consulta key_avail a cada 16 arquivos.
+- IIe (S=32BE, 12:46): 5 setas seguidas a partir da raiz do /TOTAL.REPLAY passam pelo X e param no BAD.DIR, lista do
+  BAD.DIR certa, snap responde de primeira. (Versao com a correcao do ^^: ver abaixo.)
+- MEMORIA ESGOTADA: RAM principal BSS ate $BBF3 (limite $BC00: 13 bytes); LC ate $DFFC (limite $DFFF: 3 bytes).
+  Antes de qualquer recurso novo, abrir espaco (ex.: mover codigo pouco usado para o LC/banco, encolher helptxt, ou
+  carregar partes sob demanda).
+- Binarios anteriores em build/arquivo (ATPG_S9462_20261129.SYSTEM = versao das 01:20; ATPG_P.SYSTEM = build -DPROFILE).
+- 2a versao (S=6036, 12:52): correcao do ^^ OK - passar pelo X OK; parar no X monta a lista completa (13.819.685 bytes,
+  ordem certa). ATENCAO cronometro: agora o snap e atendido NO MEIO da montagem e cada tela leva ~1,1 s para sair a 19200,
+  entao snaps seguidos atrasam a montagem (6 snaps = +6,6 s). Para cronometrar: um snap so, depois de #pause.
+- Volta ao loader por software (2026-11-29): no modo de teste o byte $1C (^\) faz o key_get saltar para $0300 (o loader
+  esta residente: o test_mode so liga se a assinatura ATL estiver em $0303). Na ponte: `#ctrl \`. Depois disso mandar
+  `#atpg upload` (NUNCA `#atpg run` sozinho: o AT nao reinicia da memoria - o segmento ONCE (inicializacao) fica sobre o
+  BSS e e destruido ao rodar; o 1o teste fez ^\ + run e travou o Apple). Teste certo (^\ + upload) ainda pendente.
+
+## Etapa 5: memoria liberada + cache de listas (passo 2) - 2026-11-29 tarde, TESTADO no IIe
+### Memoria
+- Ajuda fora da RAM principal: helptxt (linhas terminadas em NUL, 22 linhas = HELP_N) vai no segmento HELP
+  (src/atpg.cfg = apple2-system.cfg + `HELP: load = MAIN, type = ro, define = yes` DEPOIS do LC). No arquivo ela fica
+  apos a imagem do LC, sobre o que vira BSS/pilha. Construtor help_stash (a2io.s, ONCE): copia o LC ele mesmo (igual ao
+  crt0, via bltu2 da ROM; o crt0 copia de novo depois), chama xm_init e, havendo RamWorks, copia a ajuda para o banco 1
+  em $8800 (HELP_AUX) com laco proprio em pagina zero + RAMWRT. NAO usar xm_put ali: as variaveis dele estao no BSS, que
+  nesse momento cobre o ONCE e a imagem do LC (1a versao fez isso e o AT travou na partida, corrompendo a memoria ate
+  precisar de reboot). help() le as linhas do banco 1 com xm_get de 81 bytes; sem RamWorks mostra 1 linha.
+  Com 1-3 bancos a lista visivel foi para $8E00 (vmax 1962; era $8800/2218).
+- vsort_range/vsort_keys/vdup (sort em C, ~900 bytes) so no harness; no Apple sem RamWorks (<= 16 entradas) vsort_small
+  (insercao comparando mkkey + stricmp). Testado no harness com uma copia ajustada (5 ordens, 0 erros).
+- LIMITE NOVO: o fim do ARQUIVO (codigo + ONCE + imagem do LC + HELP) tem de ficar abaixo de $BF00 (MAIN). Hoje HELP vai
+  ate $BD47: ~440 bytes livres. BSS ate $B8DA (limite $BC00: ~800 livres). Conferir os dois no atpg.map.
+  Se apertar: comprimir os espacos da ajuda (~290 bytes: byte >= $80 = n espacos).
+### Cache de listas (VC_N = 8 slots)
+- Com 5+ bancos os vc_n = min(8, nb - 3) bancos do topo guardam listas prontas (slot s = banco xm_nb - s, cada um com
+  sua copia do codigo de ordenacao em $BC00, feita por vl_init no inicio). Arquivos: bancos 1..nb-vc_n (4 MB: 55 bancos
+  = 56.320 arquivos). 4 bancos: 1 slot (= sem cache). 1-3 bancos: sem cache (vc_n = 0).
+- vc[s] = {d (diretorio, NONE = showall, VC_FREE = livre), sk (ordem), age (LRU, u8)}; vc_vs[s] = copia de `vs`
+  (struct com nv, vtot, cn, cb: macros nv/vtot/st_cn/st_cb) - salvar/restaurar = memcpy.
+- build_vlist: achou (d, sortkey) -> vl_bank = banco do slot, restaura vs, pronto. Senao escolhe slot livre ou o mais
+  antigo, marca livre, monta nele; so no fim (sem abort) grava d/sk. Montagem abortada na arvore deixa o slot livre.
+- vc_clear() em: log_volume, do_copy (copy/move), do_delete, do_rename_file, do_filespec, do_deldir.
+  (Tag/untag nao mudam a ordem: a tela le os flags ao vivo. Makedir/rendir nao mexem nas listas de arquivos.)
+- Harness: volume sintetico ~/vol/TST (AAA 271, AAA/SUB 38, BBB 57, CCC 5, raiz 8; gerado por script na VM - some a
+  cada sessao). Roteiro com navegacao, ^S S/N, delete e showall: telas IDENTICAS com ATPG_XM=8 (5 slots) e ATPG_XM=4
+  (sem cache); 12 montagens contra 19; ATPG_VCHK sem erro.
+- IIe (S=9C90, 13:41-13:44): X montado 1 vez (~6 s); BAD.DIR -> X: lista completa 1 s depois (antes ~6 s); RET na janela
+  na hora; ^S S monta (~6 s); ^S N e ^S S de novo: instantaneos. Ajuda (?) lida do banco 1 OK.
+- Ideia futura: lembrar o cursor (fcur/ftop) por slot.

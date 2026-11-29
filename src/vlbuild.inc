@@ -13,6 +13,7 @@
         .export _vb_nv, _vb_tot, _vb_cn, _vb_cb
         .export _vl_rekey, _vr_s, _vr_n, _vr_off
         .export _vl_ties, _vt_n, _vt_off
+        .export _vb_poll, _vb_abort
 
 VB_EMAX = 42                    ; entries per buffer (252 bytes)
         .import _iobuf
@@ -52,6 +53,39 @@ vt_j:    .res 2
 vt_o:    .res 1                 ; name offset of this level
 vt_na:   .res 2                 ; the run: first entry, count
 vt_nn:   .res 2
+_vb_poll:  .res 1               ; 1: vl_build / vl_ties give up when a key waits (tree mode)
+_vb_abort: .res 1               ; set when they gave up (the list is not valid)
+vt_sp:   .res 1                 ; 6502 stack pointer on entry to vl_ties
+
+        .segment "LC"           ; (main RAM is full; the LC is always mapped in for reading)
+; C = 1 (and vb_abort = 1) when vb_poll is on and a key waits (keyboard, or the SSC in
+; test mode); a keyboard key is NOT read, the main loop gets it; a test-mode byte is read
+; (key_pend, or a screen dump answered at once).  ~30 cycles per call.
+vb_chk:
+        lda _vb_abort
+        bne @yes
+        lda _vb_poll
+        beq @no
+        lda KBD
+        bmi @yes
+        lda _test_mode
+        beq @no
+        lda SSCSTAT
+        and #$08
+        beq @no
+        lda SSCDATA             ; test mode: the byte has to be read to be seen
+        and #$7F
+        cmp #$1E                ; screen dump request: answer it and go on building
+        bne @key
+        jsr dump
+@no:    clc
+        rts
+@key:   ora #$80                ; any other key: kept for key_get / key_avail
+        sta key_pend
+@yes:   lda #1
+        sta _vb_abort
+        sec
+        rts
 
         .code
 vb_ia:                          ; record vb_cur -> vb_bank, vb_addr
@@ -119,7 +153,10 @@ vb_loop:
         sbc _vb_b+1
         bcc @go
         jmp vb_flush
-@go:    lda vb_addr             ; record -> vb_rec
+@go:    jsr vb_chk              ; a key waits: give up (tree mode)
+        bcc @rd
+        rts
+@rd:    lda vb_addr             ; record -> vb_rec
         sta ptr1
         lda vb_addr+1
         sta ptr1+1
@@ -486,6 +523,8 @@ vr_addr:                        ; ptr1 = vl_kb + vr_s * 6
 ; name characters (vl_rekey) and is sorted again (vl_sort), down to offset 12; same as the
 ; C vsort_range.  Recursion on the 6502 stack (7 bytes per level, at most 3 levels).
 _vl_ties:
+        tsx                     ; for vt_abt (it may leave from 3 levels down)
+        stx vt_sp
         lda _vl_kb
         sta vt_kb
         lda _vl_kb+1
@@ -500,17 +539,23 @@ _vl_ties:
         lda _vt_off
         sta vt_o
         jsr vt_level
+vt_rest:
         lda vt_kb               ; restore vl_kb
         sta _vl_kb
         lda vt_kb+1
         sta _vl_kb+1
         rts
+vt_abt: ldx vt_sp               ; a key waits: drop the recursion, restore vl_kb
+        txs
+        jmp vt_rest
 
 vt_level:                       ; range vt_a / vt_n, offset vt_o
         lda #0
         sta vt_i
         sta vt_i+1
-@loop:  jsr vt_base             ; i = dup(i)
+@loop:  jsr vb_chk
+        bcs vt_abt
+        jsr vt_base             ; i = dup(i)
         lda vt_i
         ldx vt_i+1
         jsr _vl_dup

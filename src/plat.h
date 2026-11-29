@@ -83,6 +83,8 @@ extern u16  vb_a, vb_b, vb_max, vb_nv, vb_tot, vb_cn;
 extern u8   vb_d, vb_cd, vb_sk;
 extern u32  vb_cb;
 void vl_build(void);
+/* vb_poll = 1: vl_build / vl_ties (and the C loop) stop when a key waits; vb_abort = 1 then */
+extern u8   vb_poll, vb_abort;
 
 u8   scr_init(void);
 void scr_done(void);

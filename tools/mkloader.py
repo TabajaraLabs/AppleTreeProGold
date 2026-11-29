@@ -25,14 +25,14 @@ OPS = {  # (mnemonic, mode) -> opcode
  ('lda','imm'):0xA9, ('lda','abs'):0xAD, ('lda','zp'):0xA5, ('sta','abs'):0x8D, ('sta','zp'):0x85,
  ('sta','izy'):0x91, ('sta','absy'):0x99, ('sta','absx'):0x9D, ('ldx','imm'):0xA2, ('ldx','abs'):0xAE,
  ('ldy','imm'):0xA0, ('ldy','zp'):0xA4, ('sty','zp'):0x84, ('cmp','imm'):0xC9, ('cpy','imm'):0xC0,
- ('and','imm'):0x29, ('adc','zp'):0x65, ('inc','zp'):0xE6, ('adc','imm'):0x69,
+ ('and','imm'):0x29, ('adc','zp'):0x65, ('inc','zp'):0xE6, ('inc','abs'):0xEE, ('adc','imm'):0x69,
  ('beq','rel'):0xF0, ('bne','rel'):0xD0, ('bpl','rel'):0x10, ('bcc','rel'):0x90,
  ('jsr','abs'):0x20, ('jmp','abs'):0x4C, ('jmp','ind'):0x6C,
  ('rts',''):0x60, ('clc',''):0x18, ('cld',''):0xD8, ('iny',''):0xC8, ('dex',''):0xCA, ('pha',''):0x48, ('pla',''):0x68, ('lsr',''):0x4A,
 }
 SIZE = {'imm':2, 'zp':2, 'izy':2, 'rel':2, 'abs':3, 'absy':3, 'absx':3, 'ind':3, '':1}
 
-src = [
+src_v1 = [
  ('jmp','abs','start'),
  ('db', b'ATL'),
  'PAGE:', ('db', b'\x20'),
@@ -70,11 +70,63 @@ src = [
  'pw:', ('lda','abs',SS), ('and','imm',0x10), ('beq','rel','pw'), ('pla',), ('sta','abs',SD), ('rts',),
 ]
 
+# v2 (2026-11-29): command mode at $0308 for the AppleTree ^\ key and the Ctrl-Reset vector
+#   $0308  JMP cmdent   programs the 6551 (a hardware reset clears it) and waits for:
+#     $1C           -> 'K'                (ping: the PC sees the loader is alive)
+#     'U' PAGE NBLK -> load NBLK blocks at PAGE*256 (ACK protocol as above), then 'S' + sum
+#                      (2 raw bytes, high first; v1 sends the text S=xxxx<CR>)
+#     'J'           -> run, as in v1
+#   300G (monitor) still loads at once with PAGE/NBLK, as in v1.  Progress: the character
+#   at $07F7 (end of the bottom text line) changes after each block.
+ACIA_CTL, ACIA_CMD = 0x1F, 0x4B      # read from the user's IIe SSC (2026-11-29): 19200 8N1, DTR on, no IRQ
+def src_v2(ctl, cmd):
+    return [
+ ('jmp','abs','start'),
+ ('db', b'ATL'),
+ 'PAGE:', ('db', b'\x20'),
+ 'NBLK:', ('db', b'\x88'),
+ ('jmp','abs','cmdent'),
+ 'start:', ('cld',),
+  ('lda','abs','PAGE'), ('sta','zp',P+1), ('lda','imm',0), ('sta','zp',P),
+  ('sta','zp',SUM), ('sta','zp',SUM+1),
+  ('ldx','abs','NBLK'),
+ 'blk:', ('lda','abs',SS), ('and','imm',0x10), ('beq','rel','blk'),    # transmitter empty?
+  ('lda','imm',0x06), ('sta','abs',SD),                                # ACK: send the block
+  ('ldy','imm',0),
+ 'rcv:', ('lda','abs',SS), ('and','imm',0x08), ('beq','rel','rcv'),    # byte received?
+  ('lda','abs',SD), ('sta','izy',P),
+  ('clc',), ('adc','zp',SUM), ('sta','zp',SUM), ('bcc','rel','nc'), ('inc','zp',SUM+1),
+ 'nc:', ('iny',), ('bne','rel','rcv'),
+  ('inc','abs',0x07F7),                                                # progress mark
+  ('inc','zp',P+1), ('dex',), ('bne','rel','blk'),
+  ('lda','imm',ord('S')), ('jsr','abs','putb'),                        # 'S' + sum hi, lo (raw bytes)
+  ('lda','zp',SUM+1), ('jsr','abs','putb'), ('lda','zp',SUM), ('jsr','abs','putb'),
+  ('jmp','abs','cmd'),
+ 'cmdent:', ('cld',),
+  ('lda','imm',ctl), ('sta','abs',SS + 2),                             # $C09B control
+  ('lda','imm',cmd), ('sta','abs',SS + 1),                             # $C09A command
+ 'cmd:', ('jsr','abs','gb'),
+  ('cmp','imm',ord('J')), ('beq','rel','go'),
+  ('cmp','imm',ord('U')), ('beq','rel','ul'),
+  ('cmp','imm',0x1C), ('bne','rel','cmd'),
+  ('lda','imm',ord('K')), ('jsr','abs','putb'), ('jmp','abs','cmd'),
+ 'ul:', ('jsr','abs','gb'), ('sta','abs','PAGE'), ('jsr','abs','gb'), ('sta','abs','NBLK'),
+  ('jmp','abs','start'),
+ 'go:', ('ldx','imm',0x17), ('lda','imm',0),                           # reset ProDOS memory bitmap
+ 'bm:', ('sta','absx',0xBF58), ('dex',), ('bpl','rel','bm'),
+  ('lda','imm',0xCF), ('sta','abs',0xBF58), ('lda','imm',0x01), ('sta','abs',0xBF6F),
+  ('lda','abs','PAGE'), ('sta','zp',P+1), ('lda','imm',0), ('sta','zp',P),
+  ('jmp','ind',P),
+ 'gb:', ('lda','abs',SS), ('and','imm',0x08), ('beq','rel','gb'), ('lda','abs',SD), ('rts',),
+ 'putb:', ('pha',),
+ 'pw:', ('lda','abs',SS), ('and','imm',0x10), ('beq','rel','pw'), ('pla',), ('sta','abs',SD), ('rts',),
+]
+
 def isize(it):
     if it[0] == 'db': return len(it[1])
     return SIZE[it[1] if len(it) > 1 else '']
 
-def assemble():
+def assemble(src):
     labels, pc = {}, ORG
     for it in src:
         if isinstance(it, str): labels[it[:-1]] = pc
@@ -95,9 +147,17 @@ def assemble():
     return bytes(out), labels
 
 if __name__ == '__main__':
-    code, labels = assemble()
+    # mkloader.py [-1] [--acia CTL CMD] [out]   default: v2 -> tools/loader_v2.bin (v1 -> loader.bin)
+    a = sys.argv[1:]; v1 = '-1' in a; a = [x for x in a if x != '-1']
+    ctl, cmd = ACIA_CTL, ACIA_CMD
+    if '--acia' in a:
+        k = a.index('--acia'); ctl, cmd = int(a[k+1], 16), int(a[k+2], 16); del a[k:k+3]
+    code, labels = assemble(src_v1 if v1 else src_v2(ctl, cmd))
     assert code[3:6] == b'ATL' and labels['PAGE'] == 0x306 and labels['NBLK'] == 0x307
+    if not v1: assert labels['cmdent'] and code[8] == 0x4C      # $0308 = JMP cmdent
     assert ORG + len(code) <= 0x3D0          # $03D0+ = DOS/ProDOS vectors
-    out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), 'loader.bin')
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = a[0] if a else os.path.join(here, 'loader.bin' if v1 else 'loader_v2.bin')
     open(out, 'wb').write(code)
-    print('%s: %d bytes @$0300-$%04X' % (out, len(code), ORG + len(code) - 1))
+    print('%s: %d bytes @$0300-$%04X%s' % (out, len(code), ORG + len(code) - 1,
+          '' if v1 else ' (ACIA control $%02X command $%02X)' % (ctl, cmd)))

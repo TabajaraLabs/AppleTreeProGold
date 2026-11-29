@@ -7,6 +7,8 @@ On the Apple (ProDOS + BASIC.SYSTEM prompt), type once:   PR#1   then   IN#1
   python atpg_host.py COM9 boot              type the loader into the Monitor ($0300) and verify it
   python atpg_host.py COM9 upload ATPG.SYSTEM  start the loader, send the file (ACK per 256-byte block), check S=
   python atpg_host.py COM9 run               after a good upload: start the program at $2000
+  python atpg_host.py COM9 monitor           (loader v2) running AppleTree -> loader command mode
+                                             upload also does this first: $1C -> 'K' = no Monitor needed
   python atpg_host.py COM9 keys "{DOWN}{RET}T"   send keystrokes ({UP} {DOWN} {LEFT} {RIGHT}
                                              {RET} {ESC} {TAB} {^X}=ctrl-X {@C}=Open-Apple+C {SNAP} {WAIT})
   python atpg_host.py COM9 snap              print the 80x24 screen
@@ -17,7 +19,7 @@ each block, so nothing is sent while it is busy (the SSC has no flow control).
 import sys, time, os, struct, re
 import serial
 
-LOADER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'loader.bin')
+LOADER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'loader_v2.bin')   # v2 2026-11-29 (v1: loader.bin)
 KEYS = {'UP': 0x0B, 'DOWN': 0x0A, 'LEFT': 0x08, 'RIGHT': 0x15, 'RET': 0x0D, 'ESC': 0x1B, 'TAB': 0x09}
 
 def opn(port):
@@ -80,19 +82,51 @@ def wait_ack(s, timeout):
     print('\nno ACK; Apple sent %r' % bytes(b & 0x7F for b in seen)[-40:])
     return False
 
+def loader_ping(s, tries=6):
+    """v2 loader in command mode answers $1C with 'K'.  A running AppleTree (test mode) jumps to the
+    loader on the first $1C, so a later try answers.  Nothing answers in the Monitor (v1 or v2)."""
+    for _ in range(tries):
+        s.timeout = 0.1                   # before the write (see snap)
+        while s.read(256): pass
+        s.write(b'\x1c'); s.flush()
+        t0 = time.time()
+        while time.time() - t0 < 0.6:
+            c = s.read(1)
+            if c == b'K': s.timeout = 2; return True
+    s.timeout = 2
+    return False
+
+def got_sum(buf):
+    """loader v1: text S=xxxx (bit 7 may be set); v2: 'S' + sum high + sum low (raw).  -> (sum, v) or None"""
+    m = re.search(rb'S=([0-9A-F]{4})', bytes(b & 0x7F for b in buf))
+    if m: return int(m.group(1), 16), 1
+    k = buf.rfind(b'S', 0, len(buf) - 2) if len(buf) >= 3 else -1
+    if k >= 0 and buf[k + 1] != ord('=') and len(buf) - k == 3: return buf[k + 1] * 256 + buf[k + 2], 2
+    return None
+
 def upload(s, path, addr=0x2000):
     data = strip_as(open(path, 'rb').read())
     nblk = (len(data) + 255) // 256
     data = data + bytes(nblk * 256 - len(data))
     assert addr & 0xFF == 0 and 0 < nblk < 256
-    s.reset_input_buffer(); typ(s, '\r')
-    typ(s, '306:%02X %02X\r' % (addr >> 8, nblk))
-    s.reset_input_buffer()
-    for ch in '300G\r': s.write(ch.encode()); time.sleep(0.03)
-    want = sum(data) & 0xFFFF
+    cmdmode = loader_ping(s)              # v2 loader waiting for a command (or AT sent to it by $1C)
+    if cmdmode:
+        print('loader v2 in command mode: load without the Monitor')
+        s.timeout = 0.5; s.write(bytes([ord('U'), addr >> 8, nblk])); s.flush()
+        time.sleep(0.2)                   # let the bytes leave: the loop below sets the timeout again
+    else:
+        print('no loader answer: through the Monitor (306:PP NN, 300G)')
+        s.reset_input_buffer(); typ(s, '\r')
+        typ(s, '306:%02X %02X\r' % (addr >> 8, nblk))
+        s.reset_input_buffer()
+        for ch in '300G\r': s.write(ch.encode()); time.sleep(0.03)
+    want = sum(data) & 0xFFFF; ver = 2 if cmdmode else 0
     for attempt in range(3):
         s.timeout = 0.5                   # before any write (see snap)
-        if attempt: s.reset_input_buffer(); s.write(b'L'); s.flush()   # loader: load again
+        if attempt:                       # load again: v1 'L', v2 'U' PAGE NBLK
+            s.reset_input_buffer()
+            s.write(bytes([ord('U'), addr >> 8, nblk]) if ver == 2 else b'L'); s.flush()
+            time.sleep(0.2)
         t0 = time.time()
         for i in range(nblk):
             if not wait_ack(s, 5 if i == 0 else 3):
@@ -102,22 +136,29 @@ def upload(s, path, addr=0x2000):
                 time.sleep(0.002)
             sys.stdout.write('\rblock %d/%d' % (i + 1, nblk)); sys.stdout.flush()
         buf = b''; t1 = time.time()
-        while time.time() - t1 < 8 and not re.search(rb'S=[0-9A-F]{4}', buf):
-            buf += bytes(b & 0x7F for b in s.read(1))
-        if not re.search(rb'S=[0-9A-F]{4}', buf):          # a byte of the last block was lost:
+        while time.time() - t1 < 8 and not got_sum(buf):
+            buf += s.read(1)
+        if not got_sum(buf):                                 # a byte of the last block was lost:
             for _ in range(300):                             # pad until the loader reports
-                s.write(b'\x00'); s.flush(); buf += bytes(b & 0x7F for b in s.read(8))
-                if re.search(rb'S=[0-9A-F]{4}', buf): break
+                s.write(b'\x00'); s.flush(); buf += s.read(8)
+                if got_sum(buf): break
         s.timeout = 2
-        m = re.search(rb'S=([0-9A-F]{4})', buf)
-        got = int(m.group(1), 16) if m else None
-        print('\nsent %d bytes ($%04X-$%04X) in %.1f s; Apple S=%s, expected %04X: %s' % (
+        r = got_sum(buf)
+        got = r[0] if r else None
+        if r: ver = r[1]
+        print('\nsent %d bytes ($%04X-$%04X) in %.1f s; Apple S=%s, expected %04X: %s (loader v%s)' % (
             len(data), addr, addr + len(data) - 1, time.time() - t0,
-            '%04X' % got if got is not None else '?', want, 'OK' if got == want else 'MISMATCH'))
+            '%04X' % got if got is not None else '?', want, 'OK' if got == want else 'MISMATCH', ver or '?'))
         if got == want: return True
         if got is None: return False
         s.timeout = 0.5
     return False
+
+def monitor(s):
+    """v2: send a running AppleTree (test mode) back to the loader's command mode"""
+    ok = loader_ping(s)
+    print('loader v2 answered: in command mode' if ok else 'no answer from the loader')
+    return ok
 
 def run(s):
     s.write(b'J')                         # loader resets the ProDOS bitmap and jumps to the load address
@@ -169,6 +210,7 @@ if __name__ == '__main__':
     if cmd == 'boot': boot(s)
     elif cmd == 'upload': upload(s, sys.argv[3])
     elif cmd == 'run': run(s)
+    elif cmd == 'monitor': monitor(s)
     elif cmd == 'snap': snap(s)
     elif cmd == 'keys': keys(s, sys.argv[3])
     elif cmd == 'all':

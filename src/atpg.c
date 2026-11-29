@@ -33,7 +33,13 @@ static struct dnode dirs[MAXDIRS];
 u8  iobuf[1024];
 
 static u8  ndirs, norder;
-static u16 nfiles, nv, nlogged;
+static u16 nfiles, nlogged;
+/* what a built list leaves behind (saved / restored whole by the list cache, vc_*) */
+static struct { u16 nv, vtot, cn; u32 cb; } vs;
+#define nv    vs.nv                       /* entries in the visible list */
+#define vtot  vs.vtot                     /* matching files in scope (nv stops at vmax) */
+#define st_cn vs.cn                       /* current directory: files, bytes */
+#define st_cb vs.cb
 #ifdef __CC65__
 #define order  ((u8 *)0x1400)             /* $1400-$148F */
 #define dfirst ((u16 *)0x1490)            /* $1490-$15AF: first file of each directory */
@@ -104,7 +110,7 @@ static void ftab_reset(void)
 /* visible list (2026-11-29): one entry of 6 bytes per file shown = sort key (u32) + file
    index (u16), in a RamWorks bank from vl_kb.
    With 4+ banks the last bank holds only the list (7680 entries, files use banks
-   1..n-1); with 1-3 banks it sits above the file records of bank 1 ($8800-$BBFF, 2218
+   1..n-1); with 1-3 banks it sits above the file records and the help text of bank 1 ($8E00-$BBFF, 1962
    entries); without RamWorks it is a 16-entry pair of arrays in main RAM (vl_bank = 0).
    The Shell sort runs in 6502 code copied to $BC00 of that bank (a2io.s, vl_sort).   */
 static u16 vmax;
@@ -441,8 +447,8 @@ static u32 mkkey(const struct file *f, u16 i)
 }
 
 /* statistics: whole volume (calc_stats, when sdirty) and current directory (build_vlist) */
-static u32 st_tb, st_mb, st_gb, st_cb;
-static u16 st_tn, st_mn, st_gn, st_cn;
+static u32 st_tb, st_mb, st_gb;
+static u16 st_tn, st_mn, st_gn;
 static u16 vol_total, vol_used;
 
 /* Sort of the visible list: Shell sort by key, then each run of equal keys is sorted
@@ -458,6 +464,27 @@ static u16 vol_total, vol_used;
 #else
 #define VL_ASM 0
 #endif
+#ifdef __CC65__
+/* Apple without RamWorks (vl_bank = 0): at most NS (16) entries in v16[]; a plain insertion
+   sort comparing the records (the C version of the bank sort below stays in the harness). */
+static int vcmp(u16 a, u16 b)
+{
+    static struct file x; struct file *y; u32 ka, kb;
+    x = *F(a); y = F(b);                  /* (copy first: F(b) may reuse F(a)'s cache slot) */
+    ka = mkkey(&x, a); kb = mkkey(y, b);
+    if (ka != kb) return ka < kb ? -1 : 1;
+    return sortkey == 4 ? 0 : stricmp(x.name, y->name);
+}
+static void vsort_small(void)
+{
+    u8 i, j; static struct ve t;
+    for (i = 1; i < nv; ++i) {
+        t = v16[i];
+        for (j = i; j && vcmp(v16[j - 1].i, t.i) > 0; --j) v16[j] = v16[j - 1];
+        v16[j] = t;
+    }
+}
+#else
 static u16 vb;                            /* first entry of the range being sorted */
 
 static u16 vdup(u16 i)                    /* first i with key[i] == key[i+1], else vl_n */
@@ -498,6 +525,7 @@ static void vsort_range(u16 a, u16 n, u8 off)    /* off: name characters for the
         vsort_range(a + i, j - i, off + 6);
     }
 }
+#endif
 
 #ifdef PROFILE                            /* diagnostic build: key '!' turns stages off */
 static u8 dbg;                            /* 1: no tie pass, 2: no sort at all */
@@ -512,10 +540,31 @@ static void vsort(void)
     if (VL_ASM) {                         /* key sort and the tie levels in 6502 (a2io.s) */
         vl_n = nv; vl_sort();
         if (sortkey != 4 && off < 16) { vt_n = nv; vt_off = off; vl_ties(); }
-    } else vsort_range(0, nv, off);
+    } else
+#ifdef __CC65__
+        vsort_small();
+#else
+        vsort_range(0, nv, off);
+#endif
 }
 
-static u16 vtot;                          /* matching files in scope (nv stops at vmax) */
+/* list cache (passo 2, 2026-11-29): with 5+ banks the top vc_n banks (slot s = bank xm_nb - s)
+   each hold a finished list (entries + its copy of the sort code at $BC00).  Coming back to a
+   directory / sort order already built only switches vl_bank.  Any change to the files, the
+   filespec or the volume clears it (vc_clear).  A build stopped by a key leaves its slot free. */
+#define VC_N 8
+#define VC_FREE 0xFE
+static u8  vc_n, vc_clock;
+static struct vcs { u8 d, sk, age; } vc[VC_N];   /* directory (NONE: showall), sort key, use */
+static struct vcs *vc_p;                          /* slot being built, and its number */
+static u8  vc_b;
+static u8  vc_vs[VC_N][sizeof vs];
+static void vc_clear(void) { u8 s; for (s = 0; s < VC_N; ++s) vc[s].d = VC_FREE; }
+
+static const char navkeys[] = { K_LEFT, K_DOWN, K_UP, K_RIGHT, K_PGUP, K_PGDN, K_HOME, K_END, 0 };
+#ifndef __CC65__
+u8 vb_poll, vb_abort;                     /* in vlbuild.inc on the Apple (see plat.h) */
+#endif
 
 #ifndef __CC65__
 static int fcmp_chk(u16 a, u16 b)            /* harness: reference order of two files */
@@ -541,9 +590,25 @@ static void tmark(char c) { prn_begin(); prn_char('@'); prn_char(c); prn_char('\
 
 static void build_vlist(void)
 {
-    u8 cd = curdir(); struct file *f;
+    u8 cd = curdir(); struct file *f; u8 pc = 0, d = showall ? NONE : cd, s, old = 0;
+    struct vcs *p;
     tmark('B');
-    nv = vtot = 0; st_cn = 0; st_cb = 0;
+    memset(&vs, 0, sizeof vs); vb_abort = 0;
+    if (vc_n) {
+        vc_p = vc; vc_b = 0;
+        for (s = 0, p = vc; s < vc_n; ++s, ++p) {
+            if (p->d == d && p->sk == sortkey) {             /* ready: just switch banks */
+                vl_bank = xm_nb - s; memcpy(&vs, vc_vs[s], sizeof vs);
+                p->age = ++vc_clock;
+                goto done;
+            }
+            if (p->d == VC_FREE) old = 255;                  /* a free slot, else the oldest */
+            else if ((u8)(vc_clock - p->age) > old) old = vc_clock - p->age;
+            else continue;
+            vc_p = p; vc_b = s;
+        }
+        vc_p->d = VC_FREE; vl_bank = xm_nb - vc_b;
+    }
 #ifdef __CC65__
     if (vl_bank && filespec[0] == '*' && (!filespec[1] || !strcmp(filespec, "*.*"))) {
         /* fast path (2026-11-29): records read straight from the banks by vl_build (a2io.s) */
@@ -553,7 +618,7 @@ static void build_vlist(void)
         if (showall) { vb_d = NONE; vb_a = 0; vb_b = nfiles; vl_build(); }
         else {
             vb_d = cd; vb_a = dfirst[cd]; vb_b = vb_a + dcount[cd]; vl_build();
-            vb_a = nlogged; vb_b = nfiles; vl_build();
+            if (!vb_abort) { vb_a = nlogged; vb_b = nfiles; vl_build(); }
         }
         nv = vb_nv; vtot = vb_tot; st_cn = vb_cn; st_cb = vb_cb;
     } else
@@ -561,6 +626,7 @@ static void build_vlist(void)
     {
         it_start(showall ? NONE : cd);
         while ((f = it_next()) != 0) {
+            if (vb_poll && !(++pc & 15) && key_avail()) { vb_abort = 1; break; }
             if (!specmatch(f->name)) continue;
             if (f->dir == cd) { ++st_cn; st_cb += f->size; }
             ++vtot;
@@ -568,8 +634,14 @@ static void build_vlist(void)
         }
     }
     tmark('b');
-    if (nv > 1) vsort();
+    if (!vb_abort && nv > 1) vsort();
     tmark('s');
+    if (vb_abort) { nv = 0; return; }        /* a key came first (tree mode): list left empty,
+                                                vdirty stays set, the main loop builds it again */
+    if (vc_n) {
+        p = vc_p; p->d = d; p->sk = sortkey; p->age = ++vc_clock;
+        memcpy(vc_vs[vc_b], &vs, sizeof vs);
+    }
 #ifndef __CC65__
     if (getenv("ATPG_VCHK")) {                /* harness: check the order of the list */
         u16 j, bad = 0, p; u32 k;
@@ -580,6 +652,7 @@ static void build_vlist(void)
         fprintf(stderr, "vchk sort %d nv %u vtot %u bad %u\n", sortkey, nv, vtot, bad);
     }
 #endif
+done:
     if (fcur >= nv) fcur = nv ? nv - 1 : 0;
     vdirty = 0;
 }
@@ -671,7 +744,7 @@ static void draw_hdr(void)
 static void draw_stats(void)
 {
     char s[20]; u8 y = 2; u32 freeb;
-    if (vdirty) build_vlist();
+    if (vdirty && !vb_abort) build_vlist();
     if (sdirty) calc_stats();
     scr_puts(SX, y, "FILE "); putw(SX + 5, y++, filespec, 15);
     scr_puts(SX, y, "DISK "); s[0] = '/'; strcpy(s + 1, volname); putw(SX + 5, y++, s, 15);
@@ -751,7 +824,7 @@ static void draw_files(void)
     u8 y0, h, cols, per, r, c, x, y; u16 idx;
     y0 = (mode == 2) ? EY : FY; h = (mode == 2) ? EH : FH;
     cols = fdetail ? 1 : 3; per = h * cols;
-    if (vdirty) build_vlist();
+    if (vdirty && !vb_abort) build_vlist();
     if (fcur < ftop) ftop = fcur - fcur % cols;
     if (fcur >= ftop + per) ftop = (fcur / cols - h + 1) * cols;
     for (r = 0; r < h; ++r) {
@@ -1078,7 +1151,7 @@ static void log_volume(const char *path)
     build_order();
     i = find_dir(path);
     if (i != NONE) select_dir(i);
-    vdirty = sdirty = 1;
+    vc_clear(); vdirty = sdirty = 1;
     redraw = R_ALL;
     if (err) { dir_path(errdir, pbuf); error(err, pbuf); }
     if (overflow) message(overflow & 2 ? "Warning: too many files - not all were logged"
@@ -1229,7 +1302,7 @@ static void do_copy(u8 tagged, u8 move)
         } else FW(i)->flags &= ~FF_TAG;
         if (user_abort()) break;
     }
-    vdirty = sdirty = 1;
+    vc_clear(); vdirty = sdirty = 1;
     redraw = R_ALL;
     vol_used = 0; fs_volinfo(volname, &vol_total, &vol_used);
 }
@@ -1263,7 +1336,7 @@ static void do_delete(u8 tagged)
         else remove_file(i);
         if (user_abort()) break;
     }
-    vdirty = sdirty = 1;
+    vc_clear(); vdirty = sdirty = 1;
     redraw = R_ALL;
     fs_volinfo(volname, &vol_total, &vol_used);
 }
@@ -1282,7 +1355,7 @@ static void do_rename_file(u8 tagged)
     dir_path(F(fi)->dir, pbuf2); strcat(pbuf2, "/"); strcat(pbuf2, nn);
     if ((err = fs_rename(pbuf, pbuf2)) != 0) { error(err, pbuf2); return; }
     strcpy(FW(fi)->name, nn);
-    vdirty = 1; redraw = R_ALL;
+    vc_clear(); vdirty = 1; redraw = R_ALL;
 }
 
 static void do_attrib(u8 tagged)
@@ -1324,7 +1397,7 @@ static void do_filespec(void)
     if (!input("Filespec (wildcards * ?): ", s, 15)) return;
     if (!s[0]) strcpy(s, "*.*");
     strcpy(filespec, s);
-    vdirty = sdirty = 1; fcur = ftop = 0; redraw = R_ALL;
+    vc_clear(); vdirty = sdirty = 1; fcur = ftop = 0; redraw = R_ALL;
 }
 
 static void do_sort(void)
@@ -1385,7 +1458,7 @@ static void do_deldir(void)
     fs_volinfo(volname, &vol_total, &vol_used);     /* its key block is free again */
     if (tcur) --tcur;
     build_order();
-    vdirty = sdirty = 1; redraw = R_ALL;
+    vc_clear(); vdirty = sdirty = 1; redraw = R_ALL;
 }
 
 static void do_rendir(void)
@@ -1613,36 +1686,58 @@ static void viewer(u16 fi)
 /* ------------------------------------------------------------------ */
 /* help                                                                */
 
-static const char *const helptxt[] = {
-    "AppleTree Pro Gold " VERSION "  -  tree-style file manager for ProDOS 8",
-    "",
-    "MOVING AROUND                         DIRECTORY WINDOW",
-    "  Arrows / ^K ^J ^H ^U  cursor          A  Avail - volume space",
-    "  OA+Up / ^W   page up                  D  Delete empty directory",
-    "  OA+Down / ^Z page down                F  Filespec (wildcards * and ?)",
-    "  OA+Left / ^Q top                      G  Global / S Showall files on disk",
-    "  OA+Right / ^E end                     I  Invert tags   T/U Tag/Untag dir",
-    "  RETURN  open / expand file window     L  Log another volume",
-    "  ESC     back to tree                  M  Make directory   R Rename",
-    "                                        -  collapse  +  expand  *  expand all",
-    "FILE WINDOW                             P  Print tree / file list (slot 1)",
-    "  A  Attributes (lock / unlock)",
-    "  C  Copy        M  Move              TAGGED-FILE COMMANDS",
-    "  D  Delete      R  Rename              Hold Open-Apple, or press ^A first,",
-    "  T  Tag         U  Untag               then the command letter. Also:",
-    "  I  Invert      V  View (text/hex)     ^C copy ^D delete ^O move  ^T tag all",
-    "  X  eXecute SYS/BAS                    ^X untag all   ^P print",
-    "  ^S Sort order  ^F Format (names/full)",
-    "",
-    "Independent program, not affiliated with any commercial file manager.",
-    "Q  Quit",
-    0 };
+/* help text (2026-11-29): lines ending in NUL, in segment HELP - not kept in main RAM: the
+   constructor help_stash (a2io.s) copies it to RamWorks bank 1 at HELP_AUX before the BSS is
+   cleared; help() reads it back from there.  Without a RamWorks only one line is shown. */
+#define HELP_AUX 0x8800
+#define HELP_N 22
+#ifdef __CC65__
+#pragma rodata-name (push, "HELP")
+#endif
+const char helptxt[] =
+    "AppleTree Pro Gold " VERSION "  -  tree-style file manager for ProDOS 8\0"
+    "\0"
+    "MOVING AROUND                         DIRECTORY WINDOW\0"
+    "  Arrows / ^K ^J ^H ^U  cursor          A  Avail - volume space\0"
+    "  OA+Up / ^W   page up                  D  Delete empty directory\0"
+    "  OA+Down / ^Z page down                F  Filespec (wildcards * and ?)\0"
+    "  OA+Left / ^Q top                      G  Global / S Showall files on disk\0"
+    "  OA+Right / ^E end                     I  Invert tags   T/U Tag/Untag dir\0"
+    "  RETURN  open / expand file window     L  Log another volume\0"
+    "  ESC     back to tree                  M  Make directory   R Rename\0"
+    "                                        -  collapse  +  expand  *  expand all\0"
+    "FILE WINDOW                             P  Print tree / file list (slot 1)\0"
+    "  A  Attributes (lock / unlock)\0"
+    "  C  Copy        M  Move              TAGGED-FILE COMMANDS\0"
+    "  D  Delete      R  Rename              Hold Open-Apple, or press ^A first,\0"
+    "  T  Tag         U  Untag               then the command letter. Also:\0"
+    "  I  Invert      V  View (text/hex)     ^C copy ^D delete ^O move  ^T tag all\0"
+    "  X  eXecute SYS/BAS                    ^X untag all   ^P print\0"
+    "  ^S Sort order  ^F Format (names/full)\0"
+    "\0"
+    "Independent program, not affiliated with any commercial file manager.\0"
+    "Q  Quit\0";
+#ifdef __CC65__
+#pragma rodata-name (pop)
+#endif
 
 static void help(void)
 {
     u8 i;
+    const char *h; u16 a = HELP_AUX;
     for (i = 0; i < 24; ++i) scr_fill(0, i, 80, ' ');
-    for (i = 0; helptxt[i]; ++i) scr_puts(1, i, helptxt[i]);
+#ifdef __CC65__
+    if (!xm_nb) scr_puts(1, 0, "AppleTree Pro Gold " VERSION " - the help screen needs a RamWorks card");
+    else
+#endif
+    for (i = 0; i < HELP_N; ++i) {
+#ifdef __CC65__
+        xm_bank = 1; xm_addr = a; xm_ptr = tmp; xm_len = 81; xm_get(); h = tmp;
+#else
+        h = helptxt + (a - HELP_AUX);
+#endif
+        scr_puts(1, i, h); a += strlen(h) + 1;
+    }
     putinv(1, 23, " Press any key ", 15);
     key_get();
     for (i = 0; i < 24; ++i) scr_fill(0, i, 80, ' ');
@@ -1747,12 +1842,16 @@ int main(void)
     u8 k, i;
     scr_init();
     xm_nb = scr_mach ? 0 : xm_init();                       /* IIe: RamWorks banks */
-    if (xm_nb >= 4) {                                        /* last bank: visible list */
-        maxfiles = (xm_nb > 64 ? 63 : xm_nb - 1) * 1024u;
-        vl_bank = xm_nb; vl_kb = 0x0800; vmax = 7680;     /* $0800-$BBFF */
+    if (xm_nb >= 4) {                                        /* top banks: visible lists */
+        vc_n = xm_nb - 3; if (vc_n > VC_N) vc_n = VC_N;     /* 4 banks: 1 slot (no cache) */
+        k = xm_nb - vc_n; if (k > 63) k = 63;               /* files: banks 1..k */
+        maxfiles = k * 1024u;
+        vl_kb = 0x0800; vmax = 7680;                         /* $0800-$BBFF of each slot bank */
+        for (i = 0; i < vc_n; ++i) { vl_bank = xm_nb - i; vl_init(); }
+        vc_clear();
     } else if (xm_nb) {                                      /* bank 1 above the records */
         maxfiles = xm_nb * 1024u;
-        vl_bank = 1; vl_kb = 0x8800; vmax = 2218;         /* $8800-$BBFB */
+        vl_bank = 1; vl_kb = 0x8E00; vmax = 1962;         /* $8E00-$BBFB ($8800: help text) */
     } else { maxfiles = NS; vmax = NS; }
     if (vl_bank) vl_init();
     for (i = 0; i < 24; ++i) scr_fill(0, i, 80, ' ');
@@ -1770,12 +1869,18 @@ int main(void)
     for (i = 0; i < 24; ++i) scr_fill(0, i, 80, ' ');
     dest[0] = 0;
     for (;;) {
-        if (vdirty && (redraw & (R_FILES | R_STATS))) build_vlist();
+        if (vdirty && (vb_abort || (redraw & (R_FILES | R_STATS)))) {
+            /* tree mode: a key that is already waiting (cursor going down the tree past a big
+               directory) stops the build at once, so the tree keeps up with the keys */
+            redraw |= R_FILES | R_STATS;
+            vb_poll = !mode; build_vlist(); vb_poll = 0;
+        }
         tmark('R');
         do_redraw();
         tmark('r');
         k = getk();
         tmark('K');
+        if (vb_abort && !strchr(navkeys, k)) build_vlist();   /* commands see the whole list */
         if (k == 'Q') {
             if (confirm("Quit AppleTree Pro Gold?")) break;
             redraw |= R_MENU;

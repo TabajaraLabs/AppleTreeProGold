@@ -48,7 +48,7 @@ da Apple; não são uma versão oficial da Apple.
 Precisa do [cc65](https://cc65.github.io) e de Python 3.
 
 ```
-cl65 -t apple2 -C apple2-system.cfg -Os -Cl -Wl -D,__STACKSIZE__=0x300 -m build/atpg.map -o build/ATPG.SYSTEM src/atpg.c src/plat_a2.c src/a2io.s
+cl65 -t apple2 -C src/atpg.cfg -Os -Cl -Wl -D,__STACKSIZE__=0x300 -m build/atpg.map -o build/ATPG.SYSTEM src/atpg.c src/plat_a2.c src/a2io.s
 python tools/mkpo.py -b tools/prodos/BOOTBLOCK build/appletree.po APPLETREE tools/prodos/PRODOS:FF:0000 build/ATPG.SYSTEM:FF:2000 tools/prodos/BASIC.SYSTEM:FF:2000
 ```
 
@@ -62,4 +62,6 @@ python tools/mkpo.py -b tools/prodos/BOOTBLOCK build/appletree.po APPLETREE tool
 - `src/plat_a2.c` — camada ProDOS (cc65); `src/plat_linux.c` — harness de teste no PC
 - `tools/atpg_host.py` — carrega e testa o programa num Apple real pela Super Serial Card
   (envia teclas e captura a tela); `tools/mkloader.py` gera o carregador serial sem cc65
+  (v2: espera comandos em `$0308`; um AppleTree rodando no modo de teste volta a ele com `^\`
+  e o Ctrl-Reset cai nele, então dá para recarregar o programa sem passar pelo Monitor)
 - `HANDOFF.md` — estado detalhado, o que foi testado, armadilhas e próximos passos
