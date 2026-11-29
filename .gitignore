@@ -5,3 +5,12 @@ build/atpg.map
 
 # original hand-off package (contents are in the repo)
 appletree.zip
+serial.log
+envio/
+telas/
+disco/
+tools/__pycache__/
+
+# diagnostic builds (PROFILE / TIMING)
+build/ATPG_P.SYSTEM
+build/arquivo/

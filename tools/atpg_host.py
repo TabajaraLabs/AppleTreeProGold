@@ -121,6 +121,8 @@ def upload(s, path, addr=0x2000):
 
 def run(s):
     s.write(b'J')                         # loader resets the ProDOS bitmap and jumps to the load address
+    s.flush(); time.sleep(0.2)            # 2026-11-28: let the byte leave before anyone touches the port
+                                          # (changing the timeout right after write() can drop it on Windows)
 
 def snap(s):
     # set the timeout BEFORE writing: on Windows changing it reconfigures the port and

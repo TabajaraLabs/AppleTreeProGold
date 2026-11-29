@@ -102,7 +102,7 @@ static u8 fill(const char *hp, const char *name, struct fent *e)
 }
 
 static DIR *dp; static char dhp[512];
-u8 fs_opendir(const char *p) { host(p, dhp); dp = opendir(dhp); return dp ? 0 : 0x44; }
+u8 fs_opendir(const char *p, u16 key) { (void)key; host(p, dhp); dp = opendir(dhp); return dp ? 0 : 0x44; }
 u8 fs_readdir(struct fent *e)
 {
     struct dirent *d; char hp[600];
@@ -145,6 +145,26 @@ void prn_begin(void) { printf("PRN:"); }
 void prn_char(char c) { putchar(c == '\r' ? '\n' : c); }
 void prn_end(void) {}
 
+/* expansion memory: simulated RamWorks (ATPG_XM=n banks above bank 0, default 8; 0 = none) */
+u8 xm_bank, xm_len; u16 xm_addr; void *xm_ptr;
+static unsigned char *xmem; static int xm_n;
+u8 xm_init(void)
+{
+    const char *e = getenv("ATPG_XM");
+    xm_n = e ? atoi(e) : 8;
+    if (xm_n > 0) xmem = calloc((size_t)(xm_n + 1) * 65536, 1);
+    return (u8)xm_n;
+}
+static unsigned char *xm_at(void)
+{
+    if (xm_bank == 0 || xm_bank > xm_n || xm_addr < 0x0800 || xm_addr + (xm_len ? xm_len : 256) > 0xC000) {
+        fprintf(stderr, "xm: bad access bank %d addr %04X len %d\n", xm_bank, xm_addr, xm_len); exit(3);
+    }
+    return xmem + (size_t)xm_bank * 65536 + xm_addr;
+}
+void xm_get(void) { memcpy(xm_ptr, xm_at(), xm_len ? xm_len : 256); }
+void xm_put(void) { memcpy(xm_at(), xm_ptr, xm_len ? xm_len : 256); }
+
 int atpg_main(void);
 int main(int argc, char **argv)
 {
@@ -153,3 +173,16 @@ int main(int argc, char **argv)
     for (char *c = vol; *c; ++c) *c = toupper(*c);
     return atpg_main();
 }
+
+/* visible list: atpg.c uses its C sort here (VL_ASM = 0) */
+u8 vl_bank; u16 vl_kb, vl_n;
+void vl_init(void) {}
+void vl_sort(void) { fprintf(stderr, "vl_sort called\n"); exit(3); }
+u16 vl_dup(u16 i) { (void)i; fprintf(stderr, "vl_dup called\n"); exit(3); }
+u16 vb_a, vb_b, vb_max, vb_nv, vb_tot, vb_cn; u8 vb_d, vb_cd, vb_sk; u32 vb_cb;
+void vl_build(void) { fprintf(stderr, "vl_build called\n"); exit(3); }
+u16 vr_s, vr_n; u8 vr_off;
+void vl_rekey(void) { exit(3); }
+u16 vl_end(u16 i) { (void)i; exit(3); }
+u16 vt_n; u8 vt_off;
+void vl_ties(void) { exit(3); }

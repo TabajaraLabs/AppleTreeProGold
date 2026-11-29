@@ -5,11 +5,15 @@
 #include <string.h>
 #include <stdlib.h>
 #include "plat.h"
+#ifndef __CC65__
+int fprintf(void *, const char *, ...);
+extern void *stderr;
+#include <stdlib.h>
+#endif
 
 #define VERSION "1.0"
 
 #define MAXDIRS   144
-#define MAXFILES  164
 #define NONE      0xFF
 
 struct dnode { char name[16]; u8 parent, child, sib, depth, flags; };
@@ -19,26 +23,136 @@ struct dnode { char name[16]; u8 parent, child, sib, depth, flags; };
 struct file  { char name[16]; u8 dir, type; u16 aux; u32 size;
                u16 mdate, mtime; u8 access, flags; };
 #define FF_TAG 1
-#define FF_SEL 2
+#define FF_DEL 4          /* deleted: records are never moved, only marked */
 
 #ifdef __CC65__
 #define dirs ((struct dnode *)0x0800)     /* $0800-$13FF: free RAM under ProDOS */
 #else
 static struct dnode dirs[MAXDIRS];
 #endif
-static struct file files[MAXFILES];
 u8  iobuf[1024];
 
 static u8  ndirs, norder;
-static u16 nfiles, nv;
+static u16 nfiles, nv, nlogged;
 #ifdef __CC65__
-#define order ((u8 *)0x1400)              /* $1400-$148F */
-#define vlist ((u16 *)0x1490)             /* $1490-$15FF  (<= 184 entries) */
+#define order  ((u8 *)0x1400)             /* $1400-$148F */
+#define dfirst ((u16 *)0x1490)            /* $1490-$15AF: first file of each directory */
 #else
 static u8  order[MAXDIRS];
-static u16 vlist[MAXFILES];
+static u16 dfirst[MAXDIRS];
 #endif
+static u16 dcount[MAXDIRS];               /* files logged in each directory */
+static u16 dkey[MAXDIRS];                 /* key block of each directory (0 = volume root) */
 static u8  overflow;
+
+
+/* ------------------------------------------------------------------ */
+/* file table (etapa 2, 2026-11-28): records of 32 bytes in the RamWorks banks 1..n,
+   1024 per bank at aux $0800-$87FF, reached through a 16-record direct-mapped cache.
+   Pointers from F()/FW() stay valid only until the next F()/FW() of another record that
+   maps to the same slot (i & 15): copy what you need when other records are touched.
+   Without expansion memory the cache itself holds the table (16 files).
+   Files of a directory are contiguous [dfirst, dfirst+dcount) as logged; files created
+   later (copy/move) are appended after nlogged; deleted ones are only flagged FF_DEL.  */
+#define NS 16
+static u8  fcache[NS][32];
+static u16 ftag[NS];                      /* record index + 1 held by the slot, 0 = empty */
+static u16 fdirty;                        /* one bit per slot */
+static u16 maxfiles;
+static u8  xm_nb;                         /* RamWorks banks above bank 0 */
+
+static void rec_io(u8 sl, u16 i, u8 wr)
+{
+    xm_bank = 1 + (u8)(i >> 10); xm_addr = 0x0800 + ((i & 1023) << 5);
+    xm_ptr = fcache[sl]; xm_len = sizeof(struct file);
+    if (wr) xm_put(); else xm_get();
+}
+
+static struct file *F(u16 i)
+{
+    u8 sl = (u8)i & (NS - 1);
+    if (ftag[sl] != i + 1) {
+        if (xm_nb) {
+            if (fdirty & (1u << sl)) rec_io(sl, ftag[sl] - 1, 1);
+            rec_io(sl, i, 0);
+        }
+        ftag[sl] = i + 1; fdirty &= ~(1u << sl);
+    }
+    return (struct file *)fcache[sl];
+}
+
+static struct file *FW(u16 i)
+{
+    struct file *f = F(i);
+    fdirty |= 1u << ((u8)i & (NS - 1));
+    return f;
+}
+
+static void ftab_flush(void)             /* dirty cache slots -> RamWorks */
+{
+    u8 sl;
+    if (!xm_nb) return;
+    for (sl = 0; sl < NS; ++sl) if (fdirty & (1u << sl)) rec_io(sl, ftag[sl] - 1, 1);
+    fdirty = 0;
+}
+
+static void ftab_reset(void)
+{
+    memset(ftag, 0, sizeof ftag); fdirty = 0; nfiles = nlogged = 0;
+}
+
+/* visible list (2026-11-29): one entry of 6 bytes per file shown = sort key (u32) + file
+   index (u16), in a RamWorks bank from vl_kb.
+   With 4+ banks the last bank holds only the list (7680 entries, files use banks
+   1..n-1); with 1-3 banks it sits above the file records of bank 1 ($8800-$BBFF, 2218
+   entries); without RamWorks it is a 16-entry pair of arrays in main RAM (vl_bank = 0).
+   The Shell sort runs in 6502 code copied to $BC00 of that bank (a2io.s, vl_sort).   */
+static u16 vmax;
+struct ve { u32 k; u16 i; };              /* 6 bytes on the Apple (the 6502 code knows it) */
+static struct ve ve;                      /* entry read by vget / written by vput */
+#define vkey ve.k
+#define vidx ve.i
+static struct ve v16[NS];
+
+static void vxm(u16 j, u8 wr)
+{
+    if (!vl_bank) { if (wr) v16[j] = ve; else ve = v16[j]; return; }
+    xm_bank = vl_bank; xm_addr = vl_kb + (j << 2) + (j << 1); xm_ptr = &ve; xm_len = 6;
+    if (wr) xm_put(); else xm_get();
+}
+
+static u16 vget(u16 j) { vxm(j, 0); return vidx; }
+static void vput(u16 j) { vxm(j, 1); }
+#define V(j) vget(j)
+
+/* iterator over the live files of directory d (its logged range, then the appended tail),
+   or of the whole volume (d == NONE).  One iterator at a time.                          */
+static u16 it_i, it_end, it_cur;
+static u8  it_d, it_ph;
+
+static void it_start(u8 d)
+{
+    it_d = d;
+    if (d == NONE) { it_i = 0; it_end = nfiles; it_ph = 1; }
+    else { it_i = dfirst[d]; it_end = it_i + dcount[d]; it_ph = 0; }
+}
+
+static struct file *it_next(void)
+{
+    struct file *f;
+    for (;;) {
+        if (it_i >= it_end) {
+            if (it_ph) return 0;
+            it_ph = 1; it_i = nlogged; it_end = nfiles;
+            continue;
+        }
+        it_cur = it_i++;
+        f = F(it_cur);
+        if (f->flags & FF_DEL) continue;
+        if (it_d != NONE && f->dir != it_d) continue;
+        return f;
+    }
+}
 
 static char volname[16];
 static char filespec[16] = "*.*";
@@ -192,9 +306,9 @@ static void dir_path(u8 d, char *out)
 
 static void file_path(u16 fi, char *out)
 {
-    dir_path(files[fi].dir, out);
+    dir_path(F(fi)->dir, out);
     strcat(out, "/");
-    strcat(out, files[fi].name);
+    strcat(out, F(fi)->name);
 }
 
 static void link_dir(u8 d)
@@ -223,6 +337,7 @@ static u8 add_dir(const char *name, u8 parent)
     dirs[d].parent = parent;
     dirs[d].child = dirs[d].sib = NONE;
     dirs[d].flags = 0;
+    dfirst[d] = nfiles; dcount[d] = 0;
     dirs[d].depth = (parent == NONE) ? 0 : dirs[parent].depth + 1;
     if (parent != NONE) link_dir(d);
     return d;
@@ -230,7 +345,7 @@ static u8 add_dir(const char *name, u8 parent)
 
 static void set_file(u16 i, u8 dir, const struct fent *e)
 {
-    struct file *f = &files[i];
+    struct file *f = FW(i);
     strcpy(f->name, e->name);
     f->dir = dir; f->type = e->type; f->aux = e->aux; f->size = e->size;
     f->mdate = e->mdate; f->mtime = e->mtime; f->access = e->access;
@@ -238,15 +353,14 @@ static void set_file(u16 i, u8 dir, const struct fent *e)
 
 static void add_file(u8 dir, const struct fent *e)
 {
-    if (nfiles >= MAXFILES) { overflow |= 2; return; }
-    files[nfiles].flags = 0;
+    if (nfiles >= maxfiles) { overflow |= 2; return; }
+    FW(nfiles)->flags = 0;
     set_file(nfiles++, dir, e);
 }
 
 static void remove_file(u16 i)
 {
-    memmove(&files[i], &files[i + 1], (nfiles - i - 1) * sizeof(struct file));
-    --nfiles;
+    FW(i)->flags |= FF_DEL;
 }
 
 /* find a directory node by full path ("/VOL/A/B") */
@@ -294,50 +408,202 @@ static void select_dir(u8 d)
     for (i = 0; i < norder; ++i) if (order[i] == d) { tcur = i; return; }
 }
 
-static int fcmp(const void *a, const void *b)
+/* sort key: ProDOS names use only '.', 0-9, A-Z; coded 1, 2..11, 12..37 (0 = end of name)
+   they keep strcmp order, and 3 chars in base 38 fit 16 bits (38^3 = 54872): 6 chars per key */
+static u16 b3(const u8 *c) { return ((u16)c[0] * 38 + c[1]) * 38 + c[2]; }
+
+/* 6 characters of the name from position off, base 38 (0 = past the end) */
+static u32 nkey(const struct file *f, u8 off)
 {
-    const struct file *x = &files[*(const u16 *)a], *y = &files[*(const u16 *)b];
-    switch (sortkey) {
-    case 1: if (x->type != y->type) return x->type < y->type ? -1 : 1; break;
-    case 2: if (x->mdate != y->mdate) return x->mdate < y->mdate ? -1 : 1;
-            if (x->mtime != y->mtime) return x->mtime < y->mtime ? -1 : 1;
-            break;
-    case 3: if (x->size != y->size) return x->size < y->size ? -1 : 1; break;
-    case 4: return *(const u16 *)a < *(const u16 *)b ? -1 : 1;
+    const u8 *n = (const u8 *)f->name; u8 c[6], k, ch;
+    while (off && *n) { ++n; --off; }
+    for (k = 0; k < 6; ++k) {
+        ch = *n;
+        if (!ch) c[k] = 0;
+        else {
+            ++n;
+            if (ch >= 'a') ch -= 32;
+            c[k] = ch == '.' ? 1 : ch <= '9' ? ch - '0' + 2 : ch - 'A' + 12;
+        }
     }
-    return strcmp(x->name, y->name);
+    return ((u32)b3(c) << 16) | b3(c + 3);
 }
 
-static void build_vlist(void)
+static u32 mkkey(const struct file *f, u16 i)
 {
-    u16 i; u8 cd = curdir();
-    nv = 0;
-    for (i = 0; i < nfiles; ++i)
-        if ((showall || files[i].dir == cd) && specmatch(files[i].name))
-            vlist[nv++] = i;
-    if (nv > 1) qsort(vlist, nv, sizeof(u16), fcmp);
-    if (fcur >= nv) fcur = nv ? nv - 1 : 0;
-    vdirty = 0;
+    switch (sortkey) {
+    case 1: return ((u32)f->type << 16) | (u16)(nkey(f, 0) >> 16);
+    case 2: return ((u32)f->mdate << 16) | f->mtime;
+    case 3: return f->size;
+    case 4: return i;
+    }
+    return nkey(f, 0);
 }
 
-/* statistics */
+/* statistics: whole volume (calc_stats, when sdirty) and current directory (build_vlist) */
 static u32 st_tb, st_mb, st_gb, st_cb;
 static u16 st_tn, st_mn, st_gn, st_cn;
 static u16 vol_total, vol_used;
 
+/* Sort of the visible list: Shell sort by key, then each run of equal keys is sorted
+   again by the next 6 characters of the names (name sort: characters 6-11, then 12-15;
+   type/date/size: 0-5, 6-11, 12-15), so no record has to be compared one by one.
+   cc65's qsort takes the first element as pivot: on a directory that is already in
+   order (Total Replay) that is n^2/2 compares, minutes on the Apple.  With a RamWorks
+   the key sort is 6502 code running inside the bank (vl_sort; it returns at once if the
+   range is already in order); the C version below is for the 16-entry list and the
+   Linux harness (C, range [vb, vb + vl_n)); the tie levels run in 6502 too (vl_ties). */
+#ifdef __CC65__
+#define VL_ASM vl_bank
+#else
+#define VL_ASM 0
+#endif
+static u16 vb;                            /* first entry of the range being sorted */
+
+static u16 vdup(u16 i)                    /* first i with key[i] == key[i+1], else vl_n */
+{
+    u32 k;
+    for (; i + 1 < vl_n; ++i) { vget(vb + i); k = vkey; vget(vb + i + 1); if (vkey == k) return i; }
+    return vl_n;
+}
+
+static void vsort_keys(void)
+{
+    static const u16 gaps[] = { 3937, 1750, 701, 301, 132, 57, 23, 10, 4, 1 };
+    u8 g; u16 gap, i, j, ti, n = vl_n; u32 tk;
+    for (g = 0; g < sizeof gaps / sizeof gaps[0]; ++g) {
+        gap = gaps[g];
+        if (gap >= n) continue;
+        for (i = gap; i < n; ++i) {
+            ti = vget(vb + i); tk = vkey;
+            for (j = i; j >= gap; j -= gap) { vget(vb + j - gap); if (vkey <= tk) break; vput(vb + j); }
+            vkey = tk; vidx = ti; vput(vb + j);
+        }
+    }
+}
+
+static void vsort_range(u16 a, u16 n, u8 off)    /* off: name characters for the ties */
+{
+    u16 i, j, k; u32 tk;
+    vb = a; vl_n = n;
+    vsort_keys();
+    if (sortkey == 4 || off >= 16) return;        /* unsorted: key = index, no ties */
+    for (i = 0; ; i = j) {
+        vb = a; vl_n = n;
+        i = vdup(i);
+        if (i + 1 >= n) break;
+        vget(a + i); tk = vkey;
+        for (j = i + 2; j < n; ++j) { vget(a + j); if (vkey != tk) break; }
+        for (k = i; k < j; ++k) { vget(a + k); vkey = nkey(F(vidx), off); vput(a + k); }
+        vsort_range(a + i, j - i, off + 6);
+    }
+}
+
+#ifdef PROFILE                            /* diagnostic build: key '!' turns stages off */
+static u8 dbg;                            /* 1: no tie pass, 2: no sort at all */
+#endif
+static void vsort(void)
+{
+    u8 off = sortkey ? 0 : 6;
+#ifdef PROFILE
+    if (dbg >= 2) return;
+    if (dbg) off = 16;
+#endif
+    if (VL_ASM) {                         /* key sort and the tie levels in 6502 (a2io.s) */
+        vl_n = nv; vl_sort();
+        if (sortkey != 4 && off < 16) { vt_n = nv; vt_off = off; vl_ties(); }
+    } else vsort_range(0, nv, off);
+}
+
+static u16 vtot;                          /* matching files in scope (nv stops at vmax) */
+
+#ifndef __CC65__
+static int fcmp_chk(u16 a, u16 b)            /* harness: reference order of two files */
+{
+    struct file x = *F(a), y = *F(b); char s[16], t[16]; int i;
+    switch (sortkey) {
+    case 1: if (x.type != y.type) return x.type < y.type ? -1 : 1; break;
+    case 2: if (x.mdate != y.mdate) return x.mdate < y.mdate ? -1 : 1;
+            if (x.mtime != y.mtime) return x.mtime < y.mtime ? -1 : 1; break;
+    case 3: if (x.size != y.size) return x.size < y.size ? -1 : 1; break;
+    case 4: return a < b ? -1 : 1;
+    }
+    for (i = 0; i < 16; ++i) { s[i] = x.name[i] >= 'a' ? x.name[i] - 32 : x.name[i]; t[i] = y.name[i] >= 'a' ? y.name[i] - 32 : y.name[i]; }
+    return strcmp(s, t);
+}
+#endif
+
+#ifdef TIMING                             /* diagnostic build: time marks on the SSC */
+static void tmark(char c) { prn_begin(); prn_char('@'); prn_char(c); prn_char('\r'); prn_end(); }
+#else
+#define tmark(c)
+#endif
+
+static void build_vlist(void)
+{
+    u8 cd = curdir(); struct file *f;
+    tmark('B');
+    nv = vtot = 0; st_cn = 0; st_cb = 0;
+#ifdef __CC65__
+    if (vl_bank && filespec[0] == '*' && (!filespec[1] || !strcmp(filespec, "*.*"))) {
+        /* fast path (2026-11-29): records read straight from the banks by vl_build (a2io.s) */
+        ftab_flush();
+        vb_nv = vb_tot = vb_cn = 0; vb_cb = 0;
+        vb_cd = cd; vb_sk = sortkey; vb_max = vmax;
+        if (showall) { vb_d = NONE; vb_a = 0; vb_b = nfiles; vl_build(); }
+        else {
+            vb_d = cd; vb_a = dfirst[cd]; vb_b = vb_a + dcount[cd]; vl_build();
+            vb_a = nlogged; vb_b = nfiles; vl_build();
+        }
+        nv = vb_nv; vtot = vb_tot; st_cn = vb_cn; st_cb = vb_cb;
+    } else
+#endif
+    {
+        it_start(showall ? NONE : cd);
+        while ((f = it_next()) != 0) {
+            if (!specmatch(f->name)) continue;
+            if (f->dir == cd) { ++st_cn; st_cb += f->size; }
+            ++vtot;
+            if (nv < vmax) { vkey = mkkey(f, it_cur); vidx = it_cur; vput(nv); ++nv; }
+        }
+    }
+    tmark('b');
+    if (nv > 1) vsort();
+    tmark('s');
+#ifndef __CC65__
+    if (getenv("ATPG_VCHK")) {                /* harness: check the order of the list */
+        u16 j, bad = 0, p; u32 k;
+        for (j = 1; j < nv; ++j) {
+            p = vget(j - 1); k = vkey; vget(j);
+            if (fcmp_chk(p, vidx) > 0) ++bad;
+        }
+        fprintf(stderr, "vchk sort %d nv %u vtot %u bad %u\n", sortkey, nv, vtot, bad);
+    }
+#endif
+    if (fcur >= nv) fcur = nv ? nv - 1 : 0;
+    vdirty = 0;
+}
+
 static void calc_stats(void)
 {
-    u16 i; u8 cd = curdir(); struct file *f;
-    st_tb = st_mb = st_gb = st_cb = 0; st_tn = st_mn = st_gn = st_cn = 0;
-    for (i = 0, f = files; i < nfiles; ++i, ++f) {
+    struct file *f;
+    st_tb = st_mb = st_gb = 0; st_tn = st_mn = st_gn = 0;
+    it_start(NONE);
+    while ((f = it_next()) != 0) {
         ++st_tn; st_tb += f->size;
-        if (specmatch(f->name)) {
-            ++st_mn; st_mb += f->size;
-            if (f->dir == cd) { ++st_cn; st_cb += f->size; }
-        }
+        if (specmatch(f->name)) { ++st_mn; st_mb += f->size; }
         if (f->flags & FF_TAG) { ++st_gn; st_gb += f->size; }
     }
     sdirty = 0;
+}
+
+static void tag_one(u8 on)
+{
+    struct file *f = FW(V(fcur));
+    if (on && !(f->flags & FF_TAG)) { f->flags |= FF_TAG; ++st_gn; st_gb += f->size; }
+    if (!on && (f->flags & FF_TAG)) { f->flags &= ~FF_TAG; --st_gn; st_gb -= f->size; }
+    if (fcur + 1 < nv) ++fcur;
+    redraw |= R_FILES | R_STATS;
 }
 
 /* ------------------------------------------------------------------ */
@@ -391,7 +657,7 @@ static void draw_hdr(void)
 {
     u16 d, t; char s[12];
     scr_puts(0, 0, "Path: ");
-    if (showall && mode && nv) dir_path(files[vlist[fcur]].dir, pbuf);
+    if (showall && mode && nv) dir_path(F(V(fcur))->dir, pbuf);
     else dir_path(curdir(), pbuf);
     putw(6, 0, pbuf, 57);
     clk_get(&d, &t);
@@ -405,6 +671,7 @@ static void draw_hdr(void)
 static void draw_stats(void)
 {
     char s[20]; u8 y = 2; u32 freeb;
+    if (vdirty) build_vlist();
     if (sdirty) calc_stats();
     scr_puts(SX, y, "FILE "); putw(SX + 5, y++, filespec, 15);
     scr_puts(SX, y, "DISK "); s[0] = '/'; strcpy(s + 1, volname); putw(SX + 5, y++, s, 15);
@@ -426,6 +693,8 @@ static void draw_stats(void)
     if (curdir() == 0) { s[2] = '/'; strcpy(s + 3, volname); } else strcpy(s + 2, dirs[curdir()].name);
     putw(SX, y++, s, SW);
     scr_puts(SX, y, "  Bytes"); putnum(SX + 7, y++, showall ? st_mb : st_cb, 13);
+    if (vtot > nv) { scr_puts(SX, y, " Shown: first "); putnum(SX + 14, y, nv, 5); }
+    else scr_fill(SX, y, SW, ' ');
 }
 
 static void draw_tree(void)
@@ -462,7 +731,7 @@ static void draw_tree(void)
 
 static void file_entry(char *o, u16 fi, u8 detail)
 {
-    struct file *f = &files[fi]; u8 n;
+    struct file *f = F(fi); u8 n;
     memset(o, ' ', 57);
     o[0] = (f->flags & FF_TAG) ? '+' : ' ';
     n = strlen(f->name); memcpy(o + 1, f->name, n);
@@ -496,7 +765,7 @@ static void draw_files(void)
             idx = ftop + r * cols + c;
             x = LX + c * 19;
             if (idx >= nv) { scr_fill(x, y, fdetail ? LW : 19, ' '); continue; }
-            file_entry(tmp, vlist[idx], fdetail);
+            file_entry(tmp, V(idx), fdetail);
             scr_inv = (mode && idx == fcur);
             scr_puts(x, y, tmp);
             scr_inv = 0;
@@ -730,6 +999,10 @@ static void splash(void)
     pane_centre(15, "P  R  O     G  O  L  D");
     pane_centre(17, "(c) Alexandre Souza - Tabajara Labs - Nov. 2026");
     pane_centre(18, "AppleTree Pro Gold  -  Version 1.0");
+    if (xm_nb) { strcpy(tmp, "RamWorks "); strcat(tmp, fmtnum(pbuf, (u32)xm_nb * 64 + 64));
+                 strcat(tmp, "K - up to "); strcat(tmp, fmtnum(pbuf, maxfiles)); strcat(tmp, " files"); }
+    else { strcpy(tmp, "No RamWorks found - up to "); strcat(tmp, fmtnum(pbuf, maxfiles)); strcat(tmp, " files"); }
+    pane_centre(19, tmp);
     scr_puts((80 - (sizeof freel - 1)) / 2, 23, freel);
     splash_on = 1;
 }
@@ -746,15 +1019,17 @@ static void progress(u8 y, u8 pct)
     scr_puts(PBX + PBW + 2, y, s);
 }
 
+/* path = 0: only the counter and the bar (every 16 entries inside a directory, so a big
+   directory such as Total Replay's X does not look like a hang)                      */
 static void log_progress(const char *path, u16 nf, u32 done)
 {
     u8 pct = vol_used ? (done >= vol_used ? 100 : (u8)(done * 100 / vol_used)) : 0;
     if (splash_on) {
-        scr_puts(1, 21, "Logging "); putw(9, 21, path, 70);
+        if (path) { scr_puts(1, 21, "Logging "); putw(9, 21, path, 70); }
         putnum(1, 22, nf, 6); scr_puts(8, 22, "files");
         progress(22, pct);
     } else {
-        putw(17, 22, path, 62);
+        if (path) putw(17, 22, path, 62);
         putnum(1, 23, nf, 6); scr_puts(8, 23, "files");
         progress(23, pct);
     }
@@ -768,24 +1043,37 @@ static void log_volume(const char *path)
     n = 0;
     while (*p && *p != '/' && n < 15) volname[n++] = *p++;
     volname[n] = 0;
-    ndirs = 0; nfiles = 0; overflow = 0;
+    ndirs = 0; overflow = 0; ftab_reset();
     tcur = ttop = 0; fcur = ftop = 0; showall = 0; mode = 0;
-    add_dir(volname, NONE);
+    add_dir(volname, NONE); dkey[0] = 0;
     vol_total = vol_used = 0;
     fs_volinfo(volname, &vol_total, &vol_used);
     if (!splash_on) status("Logging disk...");
     for (i = 0; i < ndirs; ++i) {
         dir_path(i, pbuf);
         log_progress(pbuf, nfiles, done);
-        if ((e = fs_opendir(pbuf)) == 0) {
+        dfirst[i] = nfiles;
+#ifdef LOGDUMP                            /* diagnostic build: every entry read goes to the SSC */
+        { const char *q = pbuf; prn_begin(); prn_char('#'); prn_char('0' + i / 10); prn_char('0' + i % 10);
+          prn_char(' '); while (*q) prn_char(*q++); prn_char('\r'); prn_end(); }
+#endif
+        if ((e = fs_opendir(pbuf, dkey[i])) == 0) {
+            u8 tick = 0;
             while (fs_readdir(&ent)) {
+                if (!(++tick & 15)) log_progress(0, nfiles, done);
+#ifdef LOGDUMP
+                { const char *q = ent.name; prn_begin(); while (*q) prn_char(*q++);
+                  prn_char(ent.type == T_DIR ? '/' : ' '); prn_end(); }
+#endif
                 done += ent.blocks;
-                if (ent.type == T_DIR) add_dir(ent.name, i);
+                if (ent.type == T_DIR) { u8 nd = add_dir(ent.name, i); if (nd != NONE) dkey[nd] = ent.key; }
                 else add_file(i, &ent);
             }
             fs_closedir();
         } else if (!err) { err = e; errdir = i; }
+        dcount[i] = nfiles - dfirst[i];
     }
+    nlogged = nfiles;
     log_progress(pbuf, nfiles, vol_used);
     build_order();
     i = find_dir(path);
@@ -844,20 +1132,24 @@ static void normpath(char *p)
 /* ------------------------------------------------------------------ */
 /* commands                                                            */
 
-static u16 mark_targets(u8 tagged)
+/* targets of a command: the file under the cursor, or the tagged files of the visible list */
+static u8 is_target(u16 j, u8 tagged)
 {
-    u16 i, n = 0;
-    for (i = 0; i < nfiles; ++i) files[i].flags &= ~FF_SEL;
+    return tagged ? (F(V(j))->flags & FF_TAG) != 0 : j == fcur;
+}
+
+static u16 count_targets(u8 tagged)
+{
+    u16 j, n = 0;
     if (!nv) return 0;
-    if (!tagged) { files[vlist[fcur]].flags |= FF_SEL; return 1; }
-    for (i = 0; i < nv; ++i)
-        if (files[vlist[i]].flags & FF_TAG) { files[vlist[i]].flags |= FF_SEL; ++n; }
+    if (!tagged) return 1;
+    for (j = 0; j < nv; ++j) if (F(V(j))->flags & FF_TAG) ++n;
     return n;
 }
 
 static void to_fent(u16 i, struct fent *e)
 {
-    struct file *f = &files[i];
+    struct file *f = F(i);
     strcpy(e->name, f->name); e->type = f->type; e->aux = f->aux; e->size = f->size;
     e->mdate = f->mdate; e->mtime = f->mtime; e->access = f->access;
 }
@@ -865,10 +1157,11 @@ static void to_fent(u16 i, struct fent *e)
 /* register a newly written file in the model */
 static void model_put(const char *dpath, const struct fent *e)
 {
-    u8 d = find_dir(dpath); u16 i;
+    u8 d = find_dir(dpath); struct file *f;
     if (d == NONE) return;
-    for (i = 0; i < nfiles; ++i)
-        if (files[i].dir == d && !strcmp(files[i].name, e->name)) { set_file(i, d, e); return; }
+    it_start(d);
+    while ((f = it_next()) != 0)
+        if (!strcmp(f->name, e->name)) { set_file(it_cur, d, e); return; }
     add_file(d, e);
 }
 
@@ -880,13 +1173,13 @@ static u8 user_abort(void)
 
 static void do_copy(u8 tagged, u8 move)
 {
-    static char asname[16];
-    u16 i, n; u8 all = 0, err, k;
+    static char asname[16], nm[16];
+    u16 i, j, n; u8 all = 0, err, k;
     struct fent e;
-    n = mark_targets(tagged);
+    n = count_targets(tagged);
     if (!n) { if (tagged) message("No tagged files"); return; }
     if (!tagged) {
-        strcpy(asname, files[vlist[fcur]].name);
+        strcpy(asname, F(V(fcur))->name);
         if (!input(move ? "Move file as: " : "Copy file as: ", asname, 15)) return;
         if (!validname(asname)) { error(0xF0, asname); return; }
     }
@@ -896,12 +1189,13 @@ static void do_copy(u8 tagged, u8 move)
     if (fs_getinfo(dest, &e) || e.type != T_DIR) {
         if (!(dest[0] == '/' && !strchr(dest + 1, '/'))) { error(0x44, dest); return; }
     }
-    for (i = nfiles; i-- > 0;) {
-        if (!(files[i].flags & FF_SEL)) continue;
-        files[i].flags &= ~FF_SEL;
+    for (j = nv; j-- > 0;) {
+        if (!is_target(j, tagged)) continue;
+        i = V(j);
+        strcpy(nm, tagged ? F(i)->name : asname);
         file_path(i, pbuf);
         strcpy(pbuf2, dest); strcat(pbuf2, "/");
-        strcat(pbuf2, tagged ? files[i].name : asname);
+        strcat(pbuf2, nm);
         if (!strcmp(pbuf, pbuf2)) { message("A file cannot be copied onto itself"); continue; }
         if (fs_getinfo(pbuf2, &e) == 0) {
             if (e.type == T_DIR) { error(0x47, pbuf2); continue; }
@@ -915,13 +1209,13 @@ static void do_copy(u8 tagged, u8 move)
             if ((err = fs_delete(pbuf2)) != 0) { error(err, pbuf2); continue; }
             file_path(i, pbuf);
             strcpy(pbuf2, dest); strcat(pbuf2, "/");
-            strcat(pbuf2, tagged ? files[i].name : asname);
+            strcat(pbuf2, nm);
         }
         status(move ? "Moving " : "Copying ");
         scr_puts(move ? 8 : 9, 22, pbuf);
         scr_puts(1, 23, "to "); scr_puts(4, 23, pbuf2);
         to_fent(i, &e);
-        strcpy(e.name, tagged ? files[i].name : asname);
+        strcpy(e.name, nm);
         err = fs_copy(pbuf, pbuf2, &e);
         if (err) {
             error(err, pbuf2);
@@ -932,7 +1226,7 @@ static void do_copy(u8 tagged, u8 move)
         if (move) {
             if ((err = fs_delete(pbuf)) != 0) error(err, pbuf);
             else remove_file(i);
-        } else files[i].flags &= ~FF_TAG;
+        } else FW(i)->flags &= ~FF_TAG;
         if (user_abort()) break;
     }
     vdirty = sdirty = 1;
@@ -942,8 +1236,8 @@ static void do_copy(u8 tagged, u8 move)
 
 static void do_delete(u8 tagged)
 {
-    u16 i, n; u8 each = 0, err, k;
-    n = mark_targets(tagged);
+    u16 i, j, n; u8 each = 0, err, k;
+    n = count_targets(tagged);
     if (!n) { if (tagged) message("No tagged files"); return; }
     if (tagged) {
         if (!confirm("Delete ALL tagged files?")) return;
@@ -951,12 +1245,12 @@ static void do_delete(u8 tagged)
         if (!k) return;
         each = (k == 'Y');
     } else {
-        strcpy(tmp, "Delete "); strcat(tmp, files[vlist[fcur]].name); strcat(tmp, " ?");
+        strcpy(tmp, "Delete "); strcat(tmp, F(V(fcur))->name); strcat(tmp, " ?");
         if (!confirm(tmp)) return;
     }
-    for (i = nfiles; i-- > 0;) {
-        if (!(files[i].flags & FF_SEL)) continue;
-        files[i].flags &= ~FF_SEL;
+    for (j = nv; j-- > 0;) {
+        if (!is_target(j, tagged)) continue;
+        i = V(j);
         file_path(i, pbuf);
         if (each) {
             strcpy(tmp, "Delete "); strcat(tmp, pbuf); strcat(tmp, " ?  (Y/N)");
@@ -979,43 +1273,44 @@ static void do_rename_file(u8 tagged)
     u16 fi; char nn[16]; u8 err;
     if (!nv) return;
     if (tagged) { message("Rename tagged: use R on each file"); return; }
-    fi = vlist[fcur];
-    strcpy(nn, files[fi].name);
+    fi = V(fcur);
+    strcpy(nn, F(fi)->name);
     if (!input("Rename file as: ", nn, 15)) return;
-    if (!strcmp(nn, files[fi].name)) return;
+    if (!strcmp(nn, F(fi)->name)) return;
     if (!validname(nn)) { error(0xF0, nn); return; }
     file_path(fi, pbuf);
-    dir_path(files[fi].dir, pbuf2); strcat(pbuf2, "/"); strcat(pbuf2, nn);
+    dir_path(F(fi)->dir, pbuf2); strcat(pbuf2, "/"); strcat(pbuf2, nn);
     if ((err = fs_rename(pbuf, pbuf2)) != 0) { error(err, pbuf2); return; }
-    strcpy(files[fi].name, nn);
+    strcpy(FW(fi)->name, nn);
     vdirty = 1; redraw = R_ALL;
 }
 
 static void do_attrib(u8 tagged)
 {
-    u16 i, n; u8 k, acc, err;
-    n = mark_targets(tagged);
+    u16 i, j, n; u8 k, acc, err;
+    n = count_targets(tagged);
     if (!n) { if (tagged) message("No tagged files"); return; }
     k = ask("Attributes:  L = Lock (read only)   U = Unlock", "LU");
-    if (!k) { for (i = 0; i < nfiles; ++i) files[i].flags &= ~FF_SEL; return; }
-    for (i = 0; i < nfiles; ++i) {
-        if (!(files[i].flags & FF_SEL)) continue;
-        files[i].flags &= ~FF_SEL;
-        acc = (k == 'L') ? ((files[i].access & 0x3C) | 0x01) : ((files[i].access & 0x3C) | 0xC3);
+    if (!k) return;
+    for (j = 0; j < nv; ++j) {
+        if (!is_target(j, tagged)) continue;
+        i = V(j);
+        acc = F(i)->access & 0x3C;
+        acc |= (k == 'L') ? 0x01 : 0xC3;
         file_path(i, pbuf);
         if ((err = fs_setaccess(pbuf, acc)) != 0) { error(err, pbuf); break; }
-        files[i].access = acc;
+        FW(i)->access = acc;
     }
     redraw = R_ALL;
 }
 
 static void tag_range(u8 how, u8 alldisk)  /* how: 0 untag 1 tag 2 invert */
 {
-    u16 i; u8 cd = curdir(); struct file *f;
-    for (i = 0, f = files; i < nfiles; ++i, ++f) {
+    struct file *f;
+    it_start((alldisk || (mode && showall)) ? NONE : curdir());
+    while ((f = it_next()) != 0) {
         if (!specmatch(f->name)) continue;
-        if (!alldisk && !(mode ? 1 : f->dir == cd)) continue;
-        if (mode && !alldisk && !showall && f->dir != cd) continue;
+        f = FW(it_cur);
         if (how == 2) f->flags ^= FF_TAG;
         else if (how) f->flags |= FF_TAG; else f->flags &= ~FF_TAG;
     }
@@ -1076,10 +1371,11 @@ static void do_makedir(void)
 
 static void do_deldir(void)
 {
-    u8 d = curdir(), err; u16 i;
+    u8 d = curdir(), err;
     if (d == 0) { message("The root directory cannot be deleted"); return; }
     if (dirs[d].child != NONE) { message("Directory is not empty (has subdirectories)"); return; }
-    for (i = 0; i < nfiles; ++i) if (files[i].dir == d) { message("Directory is not empty - delete its files first"); return; }
+    it_start(d);
+    if (it_next()) { message("Directory is not empty - delete its files first"); return; }
     dir_path(d, pbuf);
     strcpy(tmp, "Delete directory "); strcat(tmp, pbuf); strcat(tmp, " ?");
     if (!confirm(tmp)) return;
@@ -1133,7 +1429,7 @@ static void do_print(void)
     prn_char('\r'); prn_char('\r');
     if (mode) {
         for (i = 0; i < nv; ++i) {
-            file_entry(tmp, vlist[i], 1);
+            file_entry(tmp, V(i), 1);
             for (p = tmp; *p; ++p) prn_char(*p);
             prn_char('\r');
         }
@@ -1154,8 +1450,8 @@ static void do_exec(void)
 {
     u16 fi; u8 err;
     if (!nv) return;
-    fi = vlist[fcur];
-    if (files[fi].type != T_SYS && files[fi].type != T_BAS) {
+    fi = V(fcur);
+    if (F(fi)->type != T_SYS && F(fi)->type != T_BAS) {
         message("Only SYS and BAS files can be executed");
         return;
     }
@@ -1246,8 +1542,8 @@ static void viewer(u16 fi)
     file_path(fi, pbuf);
     vh = fs_open(pbuf);
     if (vh < 0) { error(0x46, pbuf); return; }
-    vsize = files[fi].size; cbase = 0; clen = 0;
-    cp[0] = 0; ncp = 1; toff = 0; vhex = files[fi].type != 0x04 && files[fi].type != 0xB0;
+    vsize = F(fi)->size; cbase = 0; clen = 0;
+    cp[0] = 0; ncp = 1; toff = 0; vhex = F(fi)->type != 0x04 && F(fi)->type != 0xB0;
     for (r = 0; r < 24; ++r) scr_fill(0, r, 80, ' ');
     for (;;) {
         scr_inv = 1;
@@ -1377,7 +1673,7 @@ static void tree_key(u8 k)
     case 'D': do_deldir(); break;
     case 'F': do_filespec(); break;
     case 'G': case 'S':
-        showall = 1; mode = 1; vdirty = sdirty = 1; fcur = ftop = 0; redraw = R_ALL; break;
+        showall = 1; mode = 1; vdirty = 1; fcur = ftop = 0; redraw = R_ALL; break;
     case 'I': tag_range(2, 0); break;
     case 'L': do_log(); break;
     case 'M': do_makedir(); break;
@@ -1394,7 +1690,7 @@ static void tree_key(u8 k)
     case K_SORT: do_sort(); break;
     case '?': case '/': help(); break;
     }
-    if (tcur != old) { vdirty = sdirty = 1; fcur = ftop = 0; redraw |= R_TREE | R_FILES | R_STATS | R_HDR; }
+    if (tcur != old) { vdirty = 1; fcur = ftop = 0; redraw |= R_TREE | R_FILES | R_STATS | R_HDR; }
 }
 
 static void file_key(u8 k)
@@ -1413,7 +1709,7 @@ static void file_key(u8 k)
         { u8 r; for (r = 2; r < 20; ++r) scr_fill(1, r, 57, ' '); }
         break;
     case K_ESC: case K_TAB:
-        mode = 0; showall = 0; vdirty = sdirty = 1; fcur = ftop = 0; redraw = R_ALL; break;
+        mode = 0; showall = 0; vdirty = 1; fcur = ftop = 0; redraw = R_ALL; break;
     case 'A': do_attrib(0); break;
     case KT('A'): do_attrib(1); break;
     case 'C': do_copy(0, 0); break;
@@ -1426,11 +1722,14 @@ static void file_key(u8 k)
     case KT('R'): do_rename_file(1); break;
     case 'F': do_filespec(); break;
     case 'I': case KT('I'): tag_range(2, 0); break;
-    case 'T': if (nv) { files[vlist[fcur]].flags |= FF_TAG; if (fcur + 1 < nv) ++fcur; sdirty = 1; redraw |= R_FILES | R_STATS; } break;
-    case 'U': if (nv) { files[vlist[fcur]].flags &= ~FF_TAG; if (fcur + 1 < nv) ++fcur; sdirty = 1; redraw |= R_FILES | R_STATS; } break;
+    case 'T': if (nv) tag_one(1); break;
+    case 'U': if (nv) tag_one(0); break;
     case KT('T'): tag_range(1, 0); break;
     case KT('U'): tag_range(0, 0); break;
-    case 'V': if (nv) viewer(vlist[fcur]); break;
+    case 'V': if (nv) viewer(V(fcur)); break;
+#ifdef PROFILE
+    case '!': dbg = (dbg + 1) % 3; vdirty = 1; redraw |= R_FILES | R_STATS; break;
+#endif
     case 'X': do_exec(); break;
     case 'P': case KT('P'): do_print(); break;
     case K_SORT: do_sort(); break;
@@ -1447,6 +1746,15 @@ int main(void)
 {
     u8 k, i;
     scr_init();
+    xm_nb = scr_mach ? 0 : xm_init();                       /* IIe: RamWorks banks */
+    if (xm_nb >= 4) {                                        /* last bank: visible list */
+        maxfiles = (xm_nb > 64 ? 63 : xm_nb - 1) * 1024u;
+        vl_bank = xm_nb; vl_kb = 0x0800; vmax = 7680;     /* $0800-$BBFF */
+    } else if (xm_nb) {                                      /* bank 1 above the records */
+        maxfiles = xm_nb * 1024u;
+        vl_bank = 1; vl_kb = 0x8800; vmax = 2218;         /* $8800-$BBFB */
+    } else { maxfiles = NS; vmax = NS; }
+    if (vl_bank) vl_init();
     for (i = 0; i < 24; ++i) scr_fill(0, i, 80, ' ');
     if (fs_startdir(pbuf2) || pbuf2[0] != '/') {
         static char v[1][16];
@@ -1463,8 +1771,11 @@ int main(void)
     dest[0] = 0;
     for (;;) {
         if (vdirty && (redraw & (R_FILES | R_STATS))) build_vlist();
+        tmark('R');
         do_redraw();
+        tmark('r');
         k = getk();
+        tmark('K');
         if (k == 'Q') {
             if (confirm("Quit AppleTree Pro Gold?")) break;
             redraw |= R_MENU;

@@ -52,6 +52,38 @@ extern u8 scr_mtext;    /* 1 = MouseText available (enhanced IIe, IIc, IIgs) */
 #define G_TT 13   /* tree: branch         $5A      [+] */
 #define G_TL 14   /* tree: last branch    $54      [`] */
 #define G_PE 15   /* progress bar, empty part: checkerboard $56 [.] */
+/* expansion memory (RamWorks on the IIe), etapa 1 2026-11-28:
+   set xm_bank/xm_addr/xm_ptr/xm_len, then call xm_get (aux->main) or xm_put (main->aux) */
+extern u8   xm_bank, xm_len;
+extern u16  xm_addr;
+extern void *xm_ptr;
+u8   xm_init(void);          /* usable banks above bank 0 (0 = none) */
+void xm_get(void);
+void xm_put(void);
+/* visible list in a RamWorks bank (atpg.c): entries of 6 bytes (key u32, file index u16) from vl_kb.
+   vl_init copies the sort code to $BC00 of bank vl_bank; vl_sort sorts vl_n entries by key;
+   vl_dup(i) returns the first j >= i with key[j] == key[j+1] (vl_n if none).            */
+extern u8   vl_bank;
+extern u16  vl_kb, vl_n;
+void vl_init(void);
+void vl_sort(void);
+u16  vl_dup(u16 i);
+u16  vl_end(u16 i);          /* first j > i with key[j] != key[i], else vl_n */
+/* vl_rekey: entries [vr_s, vr_s + vr_n) get the key of 6 name characters from vr_off */
+extern u16  vr_s, vr_n;
+extern u8   vr_off;
+void vl_rekey(void);
+/* vl_ties: the tie levels of vsort_range (atpg.c) for the sorted list [0, vt_n) */
+extern u16  vt_n;
+extern u8   vt_off;
+void vl_ties(void);
+/* vl_build: entries for records [vb_a, vb_b) of directory vb_d ($FF = any), appended
+   after vb_nv (up to vb_max); counts vb_tot and the statistics of directory vb_cd.  */
+extern u16  vb_a, vb_b, vb_max, vb_nv, vb_tot, vb_cn;
+extern u8   vb_d, vb_cd, vb_sk;
+extern u32  vb_cb;
+void vl_build(void);
+
 u8   scr_init(void);
 void scr_done(void);
 void __fastcall__ scr_puts(u8 x, u8 y, const char *s);
@@ -71,6 +103,7 @@ struct fent {
     u16  mdate, mtime;   /* ProDOS packed date / time (hour<<8|min) */
     u8   access;
     u16  blocks;         /* blocks used on disk (log progress) */
+    u16  key;            /* key block (directories: where fs_opendir starts) */
 };
 #define T_DIR 0x0F
 #define T_BAS 0xFC
@@ -81,7 +114,11 @@ extern u8 iobuf[1024];  /* shared I/O buffer (owned by core) */
 u8   fs_startdir(char *buf);                 /* "/VOL/DIR" -> buf */
 u8   fs_vols(char (*list)[16], u8 max);      /* online volume names */
 u8   fs_volinfo(const char *vol, u16 *total, u16 *used);
-u8   fs_opendir(const char *path);
+/* key = key block of the directory (from its fent), 0 = root of the volume named in path.
+   The Apple version reads the directory blocks itself (READ_BLOCK, following the block
+   chain): reading a directory FILE through ProDOS wraps after 128 blocks / 64 KB
+   (X of Total Replay: 147 blocks; entries were read twice and the last blocks lost). */
+u8   fs_opendir(const char *path, u16 key);
 u8   fs_readdir(struct fent *e);
 void fs_closedir(void);
 u8   fs_getinfo(const char *path, struct fent *e);

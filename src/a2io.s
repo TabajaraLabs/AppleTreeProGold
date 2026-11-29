@@ -479,3 +479,230 @@ iobuf_free:                     ; A/X = pointer
         and bufmap
         sta bufmap
         rts
+
+; ---------------------------------------------------------------- RamWorks (etapa 1, 2026-11-28)
+; Expansion memory on the IIe: RamWorks-style bank register at $C073 selects
+; which 64K aux bank RAMRD/RAMWRT (and ALTZP) reach.  Bank 0 = standard aux
+; (/RAM and the 80-column text page) and is never used for data.
+; While RAMRD is on, EVERY read of $0200-$BFFF (opcodes included) comes from aux,
+; so the reading code lives in the language card (segment LC, $D400+), which
+; RAMRD does not affect (ALTZP stays off: zero page and stack stay in main).
+; Parameters are copied to zero page before RAMRD is switched on (the C
+; variables are in main RAM and would be unreadable).
+        .export _xm_init, _xm_get, _xm_put
+        .export _xm_bank, _xm_len, _xm_addr, _xm_ptr
+RAMRDOFF = $C002
+RAMRDON  = $C003
+RAMWROFF = $C004
+RAMWRON  = $C005
+XMBANK   = $C073
+XMTEST   = $0800                ; probe byte used by xm_init (restored in bank 0)
+
+        .bss
+_xm_bank: .res 1                ; aux bank
+_xm_len:  .res 1                ; bytes to copy (1..255)
+_xm_addr: .res 2                ; address in the aux bank ($0800-$BFFF)
+_xm_ptr:  .res 2                ; buffer in main RAM (not $0400-$07FF)
+
+        .code
+xm_args:                        ; ptr1 = aux address, ptr2 = main buffer, Y = len, X = bank
+        lda _xm_addr
+        sta ptr1
+        lda _xm_addr+1
+        sta ptr1+1
+        lda _xm_ptr
+        sta ptr2
+        lda _xm_ptr+1
+        sta ptr2+1
+        ldy _xm_len
+        ldx _xm_bank
+        rts
+
+_xm_put:                        ; main xm_ptr -> aux bank xm_bank : xm_addr
+        jsr xm_args             ; (RAMWRT only redirects writes: can run from main RAM)
+        php
+        sei
+        stx XMBANK
+        sta RAMWRON
+@l:     dey
+        lda (ptr2),y
+        sta (ptr1),y
+        cpy #0
+        bne @l
+        sta RAMWROFF
+        lda #0
+        sta XMBANK
+        plp
+        rts
+
+_xm_get:                        ; aux bank xm_bank : xm_addr -> main xm_ptr
+        jsr xm_args
+        jmp xm_get_lc
+
+        .segment "LC"
+xm_get_lc:
+        php
+        sei
+        stx XMBANK
+        sta RAMRDON
+@l:     dey
+        lda (ptr1),y            ; aux
+        sta (ptr2),y            ; main (RAMWRT off)
+        cpy #0
+        bne @l
+        sta RAMRDOFF
+        lda #0
+        sta XMBANK
+        plp
+        rts
+
+; u8 xm_init(void): number of usable banks above bank 0 (0 = no RamWorks).
+; Writes the bank number into XMTEST of banks 127..0 (descending, so a bank that
+; mirrors a lower one is overwritten by it), then reads back from bank 1 up and
+; stops at the first bank that does not hold its own number.  Bank 0's byte is
+; saved and restored.  Assumes contiguous bank numbers.
+_xm_init:
+        php
+        sei
+        lda #0
+        sta XMBANK
+        sta RAMRDON
+        lda XMTEST              ; bank 0 byte (aux)
+        sta tmp1                ; zero page = main (ALTZP off)
+        sta RAMWRON
+        ldx #127
+@w:     stx XMBANK
+        stx XMTEST
+        dex
+        bpl @w
+        ldx #1
+@r:     stx XMBANK
+        cpx XMTEST
+        bne @e
+        inx
+        bpl @r
+@e:     dex                     ; X = last good bank = number of extra banks
+        lda #0
+        sta XMBANK
+        lda tmp1
+        sta XMTEST              ; restore bank 0 (RAMWRT still on)
+        sta RAMWROFF
+        sta RAMRDOFF
+        plp
+        txa
+        ldx #0
+        rts
+        .code
+
+; ---------------------------------------------------------------- visible list (2026-11-29)
+; The list of files shown (atpg.c) lives in a RamWorks bank: entries of 6 bytes
+; (key u32 + file index u16) from vl_kb.  Its sort runs inside that bank: vl_init copies the
+; code of vlsort.inc to VLCODE of bank vl_bank; vl_sort / vl_dup select the bank,
+; switch RAMWRT on, store their parameters in the bank's variables (VLVARS), then
+; jump to the language card, switch RAMRD on and call the code in the bank.
+        .export _vl_init, _vl_sort, _vl_dup, _vl_end
+        .export _vl_bank, _vl_kb, _vl_n
+        .importzp ptr3
+VLCODE = $BC00
+VLVARS = $BF00
+VN   = VLVARS+0                 ; entries
+VKB  = VLVARS+2                 ; first entry
+VS   = VLVARS+4                 ; vl_dup start / scan position
+G6   = VLVARS+6                 ; gap * 6
+LIM  = VLVARS+8                 ; address of entry gap
+IP   = VLVARS+10                ; address of entry i
+GI   = VLVARS+12                ; gap number
+T    = VLVARS+13                ; entry being inserted (6)
+CNT  = VLVARS+19                ; loop counter (2)
+
+        .bss
+_vl_bank: .res 1                ; 0 = no RamWorks (atpg.c keeps the list in main RAM)
+_vl_kb:   .res 2
+_vl_n:    .res 2
+
+        .rodata
+        .include "vlsort.inc"
+        .assert vl_image_size <= $0300, error, "vlsort: over $BC00-$BEFF"
+        .out .sprintf("vlsort: %d bytes", vl_image_size)
+
+        .code
+_vl_init:                       ; copy the code into bank vl_bank, 256 bytes per xm_put
+        lda #<vl_image
+        sta _xm_ptr
+        lda #>vl_image
+        sta _xm_ptr+1
+        lda #<VLCODE
+        sta _xm_addr
+        lda #>VLCODE
+        sta _xm_addr+1
+        lda _vl_bank
+        sta _xm_bank
+        lda #0                  ; 0 = 256 bytes
+        sta _xm_len
+        lda #>(vl_image_size + 255)
+        sta tmp1                ; pages (whole pages: a few bytes past the end are copied too)
+@pg:    jsr _xm_put
+        inc _xm_ptr+1
+        inc _xm_addr+1
+        dec tmp1
+        bne @pg
+        rts
+
+vl_args:                        ; (SEI done) bank on, RAMWRT on, parameters -> bank
+        ldy _vl_bank
+        sty XMBANK
+        sta RAMWRON
+        ldy _vl_n
+        sty VN
+        ldy _vl_n+1
+        sty VN+1
+        ldy _vl_kb
+        sty VKB
+        ldy _vl_kb+1
+        sty VKB+1
+        rts
+
+_vl_sort:
+        php
+        sei
+        jsr vl_args
+        jmp vl_lcsort
+
+_vl_dup:                        ; u16 vl_dup(u16 start)
+        php
+        sei
+        jsr vl_args
+        sta VS
+        stx VS+1
+        jmp vl_lcdup
+
+_vl_end:                        ; u16 vl_end(u16 start)
+        php
+        sei
+        jsr vl_args
+        sta VS
+        stx VS+1
+        jmp vl_lcend
+
+        .segment "LC"
+vl_lcsort:
+        sta RAMRDON
+        jsr VLCODE
+        jmp vl_lcout
+vl_lcend:
+        sta RAMRDON
+        jsr VLCODE+6
+        jmp vl_lcout
+vl_lcdup:
+        sta RAMRDON
+        jsr VLCODE+3
+vl_lcout:
+        sta RAMRDOFF            ; A/X (vl_dup result) are kept
+        sta RAMWROFF
+        ldy #0
+        sty XMBANK
+        plp
+        rts
+        .code
+        .include "vlbuild.inc"
+

@@ -77,28 +77,71 @@ u8 fs_volinfo(const char *vol, u16 *total, u16 *used)
     return 0;
 }
 
-static DIR *dp;
-u8 fs_opendir(const char *path)
+/* directory reader (2026-11-28): READ_BLOCK straight into iobuf[0..511], following the
+   chain of directory blocks (bytes 2-3 = next block).  cc65's opendir/readdir read the
+   directory as a file, and ProDOS wraps that file after 128 blocks (64 KB).            */
+static u8  dunit;                         /* unit of the volume being read */
+static u16 dblk;
+static u8  dent, depb, delen;
+static struct { u8 cnt, unit; void *buf; u16 blk; } rbp;
+static struct { u8 cnt, unit; void *buf; } olp;
+
+static u8 rdblk(u16 b)
 {
-    _oserror = 0;
-    dp = opendir(path);
-    return dp ? 0 : oserr();
+    rbp.cnt = 3; rbp.unit = dunit; rbp.buf = iobuf; rbp.blk = b;
+    return mli(0x80, &rbp);
+}
+
+/* unit of the volume named by "/VOL/...": ON_LINE for all units into iobuf[512..767] */
+static u8 vol_unit(const char *path)
+{
+    const char *p = path + 1; u8 l = 0, i, e; const u8 *r;
+    while (p[l] && p[l] != '/') ++l;
+    olp.cnt = 2; olp.unit = 0; olp.buf = iobuf + 512;
+    if ((e = mli(0xC5, &olp)) != 0) return e;
+    for (i = 0, r = iobuf + 512; i < 16 && r[0]; ++i, r += 16)
+        if ((r[0] & 15) == l && !memcmp(r + 1, p, l)) { dunit = r[0] & 0xF0; return 0; }
+    return 0x45;                              /* volume not found */
+}
+
+u8 fs_opendir(const char *path, u16 key)
+{
+    u8 e;
+    if (!key) { if ((e = vol_unit(path)) != 0) return e; key = 2; }
+    dblk = key;
+    if ((e = rdblk(dblk)) != 0) return e;
+    delen = iobuf[0x23]; depb = iobuf[0x24];  /* from the directory header */
+    if (delen < 0x27 || !depb) return 0x4A;   /* not a directory block */
+    dent = 1;                                 /* entry 0 of the key block is the header */
+    return 0;
 }
 
 u8 fs_readdir(struct fent *e)
 {
-    struct dirent *d = readdir(dp);
-    if (!d) return 0;
-    strcpy(e->name, d->d_name);
-    e->type = d->d_type; e->aux = d->d_auxtype; e->size = d->d_size;
-    /* cc65 snapshot (2.19-git): date and time are both in d_mtime (older 2.19: d_mdate/d_mtime) */
-    memcpy(&e->mdate, &d->d_mtime.date, 2);
-    memcpy(&e->mtime, &d->d_mtime.time, 2);
-    e->access = d->d_access; e->blocks = d->d_blocks;
-    return 1;
+    const u8 *r; u8 n;
+    for (;;) {
+        if (dent >= depb) {
+            dblk = iobuf[2] | ((u16)iobuf[3] << 8);
+            if (!dblk || rdblk(dblk)) return 0;
+            dent = 0;
+        }
+        r = iobuf + 4 + (u16)dent++ * delen;
+        if (!(r[0] & 0xF0)) continue;          /* deleted entry */
+        n = r[0] & 15;
+        memcpy(e->name, r + 1, n); e->name[n] = 0;
+        e->type = r[0x10];
+        e->key = r[0x11] | ((u16)r[0x12] << 8);
+        e->blocks = r[0x13] | ((u16)r[0x14] << 8);
+        e->size = r[0x15] | ((u16)r[0x16] << 8) | ((u32)r[0x17] << 16);
+        e->access = r[0x1E];
+        e->aux = r[0x1F] | ((u16)r[0x20] << 8);
+        e->mdate = r[0x21] | ((u16)r[0x22] << 8);
+        e->mtime = r[0x23] | ((u16)r[0x24] << 8);
+        return 1;
+    }
 }
 
-void fs_closedir(void) { closedir(dp); }
+void fs_closedir(void) {}
 
 u8 fs_getinfo(const char *path, struct fent *e)
 {

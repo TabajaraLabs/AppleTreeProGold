@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Build a ProDOS order (.po) disk image.  usage: mkpo.py out.po VOLNAME file:TYPE:AUX [...]
-cc65 AppleSingle headers are stripped automatically.  No boot code / PRODOS is
-included: copy PRODOS onto the image (e.g. with CiderPress) if it must boot."""
+"""Build a ProDOS order (.po) disk image.
+usage: mkpo.py [-b BOOTBLOCK] out.po VOLNAME file:TYPE:AUX [...]
+cc65 AppleSingle headers are stripped automatically.  Files go into the root in the
+order given.  For a bootable image pass -b with the 512-byte ProDOS boot block (block 0)
+and put PRODOS first: at boot ProDOS runs the first *.SYSTEM file of the root after it
+(tools/prodos has the boot block, PRODOS 2.4.3 and BASIC.SYSTEM 1.7)."""
 import sys, os, struct, time
 
 def strip_applesingle(d):
@@ -17,7 +20,12 @@ def pdate(t):
     return ((lt.tm_year % 100) << 9) | (lt.tm_mon << 5) | lt.tm_mday, (lt.tm_hour << 8) | lt.tm_min
 
 def main():
-    out, vol = sys.argv[1], sys.argv[2].upper()
+    args = sys.argv[1:]
+    boot = None
+    if args[:1] == ['-b']:
+        boot = open(args[1], 'rb').read(); args = args[2:]
+        if len(boot) != 512: sys.exit('boot block must be 512 bytes')
+    out, vol = args[0], args[1].upper()
     nblk = 280
     img = bytearray(512 * nblk)
     used = set(range(0, 7))
@@ -26,7 +34,7 @@ def main():
         b = nxt[0]; nxt[0] += 1; used.add(b); return b
     d, t = pdate(time.time())
     entries = []
-    for spec in sys.argv[3:]:
+    for spec in args[2:]:
         path, ftype, aux = spec.split(':')
         data = strip_applesingle(open(path, 'rb').read())
         name = os.path.basename(path).upper()[:15]
@@ -60,7 +68,8 @@ def main():
         off = blk*512 + 4 + idx*39; img[off:off+39] = e; slot += 1
     for b in range(nblk):
         if b not in used: img[6*512 + b // 8] |= 0x80 >> (b % 8)
+    if boot: img[0:512] = boot
     open(out, 'wb').write(img)
-    print(f"{out}: {len(entries)} file(s), {nxt[0]} blocks used")
+    print(f"{out}: {len(entries)} file(s), {nxt[0]} blocks used" + (", bootable" if boot else ""))
 
 main()
