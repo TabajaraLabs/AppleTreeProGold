@@ -178,7 +178,7 @@ e (imagem BOOTAVEL, pedido do usuario em 2026-11-29: e ela que vai para o GitHub
 `python tools/mkpo.py -b tools/prodos/BOOTBLOCK build/appletree.po APPLETREE tools/prodos/PRODOS:FF:0000 build/ATPG.SYSTEM:FF:2000 tools/prodos/BASIC.SYSTEM:FF:2000`
 (ou `make`). tools/prodos = bootblock, PRODOS 2.4.3 e BASIC.SYSTEM 1.7 tirados de Documents/Claude/Apple II/ProDOS_InstBoot/
 ProDOS_2_4_3.po. A ordem importa: o ProDOS roda o primeiro *.SYSTEM da raiz -> ATPG.SYSTEM antes do BASIC.SYSTEM.
-Boot da imagem ainda NAO testado no hardware/emulador.
+Boot da imagem TESTADO no IIe em 2026-11-29 (build do log rapido): abre direto no AppleTree, "100%" segundo o usuario.
 Harness no Windows (mingw): gcc com um -include que defina `mkdir(a,b)` como `_mkdir(a)`; `ATPG_MT=1` simula MouseText.
 
 ## MouseText (2026-11-22, verificado no IIe enhanced)
