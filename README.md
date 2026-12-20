@@ -65,3 +65,7 @@ python tools/mkpo.py -b tools/prodos/BOOTBLOCK build/appletree.po APPLETREE tool
   (v2: espera comandos em `$0308`; um AppleTree rodando no modo de teste volta a ele com `^\`
   e o Ctrl-Reset cai nele, então dá para recarregar o programa sem passar pelo Monitor)
 - `HANDOFF.md` — estado detalhado, o que foi testado, armadilhas e próximos passos
+
+## Licença
+
+Conteúdo original sob **CC BY‑NC 4.0**: uso livre, inclusive em outros projetos, **desde que citada a origem (Tabajara Labs)** e **sem fins comerciais**. Detalhes em [`LICENCA.md`](LICENCA.md); texto legal em `LICENSE`. Material de terceiros mantém as licenças originais.
